@@ -7,6 +7,92 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## [0.34.2] - 2026-11-27
+
+### Fixed
+
+- **Reranking through remote workers**: a worker relays the hub's requests
+  to its own router's Ollama port, which did not serve `/v1/rerank` or its
+  aliases. Probing a worker from the hub found reranking missing even when
+  the worker's own probe found it, and rerank requests routed through the
+  worker got a 404. The Ollama port now serves reranking too. Workers need
+  this release; probe them again from the hub after upgrading.
+
+## [0.34.1] - 2026-11-19
+
+### Fixed
+
+- **Reranking and Anthropic Messages on the shared port**: with
+  `API_ON_DASHBOARD_PORT=true`, `/v1/rerank` (and `/rerank`,
+  `/v1/reranking`, `/reranking`, `/v2/rerank`), `/v1/messages` and
+  `/v1/messages/count_tokens` reached the dashboard, which redirected them
+  to `/login` and logged nothing. They now reach the API, like the other
+  `/v1` routes.
+- Any other `/v1/` or `/v2/` path on the shared port gets the API's JSON
+  404 or 405 instead of a login redirect.
+- A 404 or 405 from either API port goes to the request log when the
+  request carries a valid API key, as before for 404s on known routes.
+  Anonymous ones still stay out, so scanners cannot fill the log.
+
+## [0.34.0] - 2026-11-18
+
+### Added
+
+- **Shared private model groups**: a user can tick **Share with everyone**
+  on one of their model groups (off by default). Other users see it under
+  **Shared by others** on **My model groups** (`/api/shared-groups`) and
+  can opt in to it; only those who do can use it, from their own keys and
+  chats. An opted-in group wins over a router-wide group or model of the
+  same name for that user, and the page calls this out. Unsharing a group
+  drops everyone's opt-in.
+
+## [0.33.0] - 2026-11-18
+
+### Added
+
+- **Sortable tables**: click a column heading on Issued Keys, Usage and
+  My API keys to sort by it; click again to reverse. A table keeps its sort
+  when its rows reload.
+- **Usage by key and provider** shows each key's owner and label, and the
+  Errors column shows the share of requests that failed, e.g. `2 (13%)`.
+- **My API keys** shows the user's own usage (new
+  `GET /api/my-keys/usage`, only their own keys) with the same table as the
+  API Keys tab.
+
+### Changed
+
+- **API Keys tab**: Usage has its own sub-tab, between Issued Keys and
+  Generate API Key.
+- **My API keys** looks like the API Keys tab: sub-tabs (Your keys, Usage,
+  New key, Recent changes), the same columns (Fallback and Sessions under
+  Routing, Created under Last used) and badges, and Edit plus a "⋯" menu
+  for the other actions.
+
+## [0.32.0] - 2026-11-18
+
+### Added
+
+- **Private model groups**: any signed-in user can define model groups of
+  their own on the new **My model groups** page (`/api/my-groups`). Only
+  requests made with that user's own API keys, and their dashboard chats,
+  can use them; they appear in that user's `/api/tags` and `/v1/models`
+  and nobody else's. A private group's name is unique per user and wins
+  over a model or shared group of the same name for its owner. A key
+  limited to some models may use one only when it may use every member.
+  Groups are compiled into the routing table, so resolving one is a single
+  lookup and warm requests still make no database calls. New setting
+  `LLAMA_ROUTER_MAX_MODEL_GROUPS_PER_USER` (default 20); deleting a user
+  deletes their groups.
+
+### Changed
+
+- **API Keys tab** splits into sub-tabs: Issued Keys (with renewal requests
+  and usage), Generate API Key, and Security (with expiry and renewal). The
+  keys table gets the full width; Fallback and Sessions show under Routing,
+  Created under Last Used, and the row actions other than Edit move to a
+  "⋯" menu, so a row fits on one line. The Open access badge now opens the
+  Security sub-tab.
+
 ## [0.31.0] - 2026-11-13
 
 ### Added
