@@ -7,6 +7,8 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-06
+
 ### Added
 
 - **API keys limited to some providers**: when creating or editing a key
