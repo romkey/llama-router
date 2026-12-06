@@ -501,6 +501,27 @@ curl -X PATCH http://localhost/api/keys/1 \
 
 `GET /api/my-keys/allowable` lists the groups and model names a key can be limited to.
 
+## Limiting a Key to Some Providers
+
+By default the router may send a key's requests to any provider (within the key's local or cloud limit). To limit one, choose **Only these** under "Providers this key can use" when creating or editing it, and tick the providers.
+
+- Requests with the key go only to those providers. When none of them can serve a request (offline, the model isn't there, or they already failed this request), it is refused with HTTP 503 and `Retry-After`. It is **never** sent to another provider, whatever the key's fallback setting; a model fallback is followed only onto a model one of the key's providers serves. A model no provider serves still gets the usual "not found".
+- Routing ranks candidates among the key's providers only, so one of them in a weaker tier (failing recently, say) is still used rather than the request being refused because a provider outside the list is healthier. The routing table builds that ranking for each provider list on first use and keeps it until the table is rebuilt.
+- The list narrows the key's locality, never widens it. A key past its daily spend cap whose providers are all cloud gets 429.
+- Failover after an upstream error moves only to another of the key's providers. Chaos mode picks only among them. A pin to a provider outside the list is ignored (refused with 503 when pins are strict), and new pins must name a provider in the list.
+- The **Route Explorer** shows the list and marks every other provider as excluded.
+- Deleting a provider removes it from every key's list. A limited key whose list ends up empty can use nothing; it never becomes unlimited.
+
+Users can limit their own keys the same way on **My API keys**. In the API, `allowed_providers` is `null` for any provider, or a list of provider ids:
+
+```bash
+curl -X PATCH http://localhost/api/keys/1 \
+  -H 'Content-Type: application/json' \
+  -d '{"allowed_providers": [2, 5]}'
+```
+
+`GET /api/my-keys/allowable` lists the providers (`all_providers`) a key can be limited to.
+
 ## API Key Model Pinning
 
 API keys can optionally pin specific models to specific providers. When a pinned model is requested with that key, llama-router always chooses the configured provider for that model (if available), bypassing latency/throughput scoring.

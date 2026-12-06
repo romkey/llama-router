@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "key_access_picker.html" import key_access_fields, key_access_script %}
+{% from "key_access_picker.html" import key_access_fields, key_provider_fields, key_access_script %}
 {% from "key_usage.html" import key_usage_card %}
 {% block title %}My API keys - llama-router{% endblock %}
 
@@ -116,6 +116,7 @@
                         </select>
                     </div>
                     {{ key_access_fields('my-key') }}
+                    {{ key_provider_fields('my-key') }}
                     <div class="small text-muted mb-3" id="my-key-limits">Loading limits…</div>
                     <button class="btn btn-sm btn-primary" onclick="issueMyKey()">
                         <i class="bi bi-plus-lg me-1"></i>Issue key
@@ -181,6 +182,7 @@
                     </select>
                 </div>
                 {{ key_access_fields('my-edit') }}
+                {{ key_provider_fields('my-edit') }}
                 <div class="small text-muted mb-2" id="my-edit-limits"></div>
                 <div id="my-edit-status" class="small text-danger" role="status"></div>
             </div>
@@ -344,7 +346,8 @@ function loadMyKeys() {
                 '<td data-sort-value="' + esc(k.routing_mode) + '"><span class="badge ' + mode[0] + '">' + esc(mode[1]) + '</span>' +
                     '<div class="small text-muted text-nowrap">fallback ' + (k.allow_fallback ? 'allowed' : 'disallowed') + '</div>' +
                     '<div class="small text-muted text-nowrap">sessions ' + affinity + '</div></td>' +
-                '<td data-sort-value="' + esc(k.locality || 'any') + '">' + localityBadge(k.locality) + '</td>' +
+                '<td data-sort-value="' + esc(k.locality || 'any') + '">' + localityBadge(k.locality) +
+                    (k.restrict_providers ? '<div class="small text-muted text-nowrap" title="Only these providers serve this key; nothing falls back to others">' + esc(KeyAccess.providerSummary(k)) + '</div>' : '') + '</td>' +
                 '<td class="small text-nowrap" data-sort-value="' + Number(k.spent_today_usd || 0) + '">' + money(k.spent_today_usd) + cap + '</td>' +
                 '<td class="small text-nowrap" data-sort-value="' + Number(k.tokens_today || 0) + '">' + esc(Number(k.tokens_today || 0).toLocaleString()) +
                     (k.daily_token_limit ? ' <span class="text-muted">/ ' + esc(Number(k.daily_token_limit).toLocaleString()) + '</span>' : '') +
@@ -394,7 +397,8 @@ function issueMyKey() {
             strict_pins: document.getElementById('my-key-strict').checked,
             label: document.getElementById('my-key-label').value,
             expires_at: document.getElementById('my-key-expires').value || null,
-            allowed: KeyAccess.value('my-key')
+            allowed: KeyAccess.value('my-key'),
+            allowed_providers: KeyAccess.providersValue('my-key')
         })
     }).then(function(r) {
         if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || 'Failed'); });
@@ -446,7 +450,7 @@ function editMyKey(id, prefix) {
             'Providers: ' + localityLabel(k.locality) +
             (k.daily_spend_cap_usd == null ? '' : '; daily spend cap ' + money(k.daily_spend_cap_usd)) +
             '. An administrator sets these.';
-        return KeyAccess.render('my-edit', k.allowed);
+        return Promise.all([KeyAccess.render('my-edit', k.allowed), KeyAccess.renderProviders('my-edit', k.allowed_providers)]);
     }).then(function() {
         if (_myEditId !== id) return;
         status.textContent = '';
@@ -467,7 +471,8 @@ function saveMyKey() {
             session_affinity: document.getElementById('my-edit-affinity').value,
             strict_pins: document.getElementById('my-edit-strict').checked,
             expires_at: (function(el) { return el.value === (el.dataset.original || '') ? undefined : (el.value || null); })(document.getElementById('my-edit-expires')),
-            allowed: KeyAccess.value('my-edit')
+            allowed: KeyAccess.value('my-edit'),
+            allowed_providers: KeyAccess.providersValue('my-edit')
         })
     }).then(function(r) {
         if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || 'Failed to save'); });
@@ -515,6 +520,9 @@ function openMyPins(id, prefix, locality, strict) {
         : fetch('/api/my-keys/allowable').then(jsonOrThrow).then(function(a) { _myPins.allowable = a; return a; });
     Promise.all([allowable, fetch('/api/my-keys/' + id).then(jsonOrThrow)]).then(function(res) {
         if (_myPins.id !== id) return;
+        _myPins.providers = res[1].allowed_providers
+            ? res[1].allowed_providers.map(function(p) { return p.id; })
+            : null;
         fillPinModels(res[0], res[1].allowed);
         loadMyPins();
     }).catch(function(err) { document.getElementById('my-pins-status').textContent = err.message; });
@@ -537,8 +545,11 @@ function fillPinProviders() {
     var model = document.getElementById('my-pin-model').value;
     var list = ((_myPins.allowable || {}).providers || {})[model] || [];
     var loc = _myPins.locality;
+    var mine = _myPins.providers;
     var sel = document.getElementById('my-pin-provider');
-    sel.innerHTML = list.filter(function(p) { return !loc || p.locality === loc; }).map(function(p) {
+    sel.innerHTML = list.filter(function(p) {
+        return (!loc || p.locality === loc) && (!mine || mine.indexOf(p.id) >= 0);
+    }).map(function(p) {
         return '<option value="' + esc(p.id) + '">' + esc(p.name) + ' (' + esc(p.locality) + ')</option>';
     }).join('') || '<option value="">No provider this key may use</option>';
 }

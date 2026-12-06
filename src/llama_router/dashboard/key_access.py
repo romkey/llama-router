@@ -1,4 +1,5 @@
-"""Which models and model groups an API key may use, for the dashboard API.
+"""Which models, model groups and providers an API key may use, for the
+dashboard API.
 
 A request body carries it as ``allowed``: ``null`` for any model, or
 ``{"models": [names], "groups": [group ids]}`` to limit the key to those.
@@ -101,8 +102,78 @@ async def access_json(db: Database, key_id: int) -> dict[str, Any] | None:
 
 
 async def with_access(db: Database, key: dict[str, Any]) -> dict[str, Any]:
-    """*key* (a ``list_api_keys`` row) with its ``allowed`` value."""
-    return {**key, "allowed": await access_json(db, int(key["id"]))}
+    """*key* (a ``list_api_keys`` row) with its ``allowed`` and
+    ``allowed_providers`` values."""
+    key_id = int(key["id"])
+    return {
+        **key,
+        "allowed": await access_json(db, key_id),
+        "allowed_providers": await provider_access_json(db, key_id),
+    }
+
+
+# Providers: ``allowed_providers`` is ``null`` for any provider, or a list of
+# provider ids. A limited key is only ever routed to those; when none of
+# them can serve a request, it is refused rather than sent elsewhere.
+
+
+async def parse_provider_access(db: Database, raw: Any) -> tuple[int, ...] | None:
+    """Validate a body's ``allowed_providers`` value: None for any provider,
+    or the ids (which must exist) the key is limited to."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise HTTPException(
+            status_code=400,
+            detail="allowed_providers must be null or a list of provider ids",
+        )
+    if len(raw) > MAX_ENTRIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"allowed_providers may list at most {MAX_ENTRIES} providers",
+        )
+    for p in raw:
+        if isinstance(p, bool) or not isinstance(p, int):
+            raise HTTPException(
+                status_code=400, detail="allowed_providers must be provider ids"
+            )
+    ids = tuple(dict.fromkeys(raw))
+    if ids:
+        known = {p.id for p in await db.list_providers()}
+        missing = [p for p in ids if p not in known]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No provider with id {', '.join(map(str, missing))}",
+            )
+    return ids
+
+
+async def store_provider_access(
+    db: Database, key_id: int, provider_ids: tuple[int, ...] | None
+) -> None:
+    await db.set_api_key_provider_access(
+        key_id, provider_ids is not None, list(provider_ids or ())
+    )
+
+
+async def provider_access_json(
+    db: Database, key_id: int
+) -> list[dict[str, Any]] | None:
+    """The key's ``allowed_providers`` as the API returns it: None for any
+    provider, else ``[{"id", "name"}]``."""
+    access = await db.get_api_key_provider_access(key_id)
+    if access is None or not access["restricted"]:
+        return None
+    return list(access["providers"])
+
+
+async def provider_allowed(db: Database, key_id: int, provider_id: int) -> bool:
+    """Whether the key may use the provider (keys not limited may use any)."""
+    access = await db.get_api_key_provider_access(key_id)
+    if access is None or not access["restricted"]:
+        return True
+    return any(p["id"] == provider_id for p in access["providers"])
 
 
 async def allowable(db: Database, served: list[str]) -> dict[str, Any]:

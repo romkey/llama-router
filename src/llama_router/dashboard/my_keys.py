@@ -51,7 +51,10 @@ from .key_access import (
     UNRESTRICTED,
     allowable,
     parse_access,
+    parse_provider_access,
+    provider_allowed,
     store_access,
+    store_provider_access,
     with_access,
 )
 from .pages import dash_page_ctx, templates
@@ -191,6 +194,8 @@ async def issue_my_key(request: Request) -> JSONResponse:
     expires_at = self_issued_expiry(parse_expiry(body.get("expires_at")))
     # Limiting a key to some models only narrows it, so users may.
     access = await parse_access(db, body.get("allowed"))
+    # So is limiting it to some providers: the key's locality still applies.
+    providers = await parse_provider_access(db, body.get("allowed_providers"))
     plaintext, hashed = await new_api_key()
     key_id = await db.create_api_key(
         key_prefix=key_prefix(plaintext),
@@ -206,6 +211,8 @@ async def issue_my_key(request: Request) -> JSONResponse:
     )
     if access is not UNRESTRICTED:
         await store_access(db, key_id, access)
+    if providers is not None:
+        await store_provider_access(db, key_id, providers)
     if expires_at is not None:
         await db.set_api_key_expiry(key_id, expires_at, owner_user_id=owner)
     return JSONResponse(
@@ -218,6 +225,7 @@ async def issue_my_key(request: Request) -> JSONResponse:
             "allow_fallback": allow_fallback,
             "session_affinity": session_affinity,
             "strict_pins": strict_pins,
+            "allowed_providers": None if providers is None else list(providers),
             **defaults,
         }
     )
@@ -251,9 +259,9 @@ async def my_key_usage(request: Request, period: str = "7d") -> JSONResponse:
 
 @router.get("/api/my-keys/allowable")
 async def allowable_models(request: Request) -> JSONResponse:
-    """What a key can be limited to: model groups and known model names,
-    and for each model or group the providers serving it (id, name and
-    locality only), for choosing a pin. For the key forms on My API keys
+    """What a key can be limited to: model groups, known model names and
+    providers, and for each model or group the providers serving it (id,
+    name and locality only), for choosing a pin. For the key forms on My API keys
     and the API Keys tab."""
     _owner_or_admin(request)
     db = deps.get_db()
@@ -272,6 +280,10 @@ async def allowable_models(request: Request) -> JSONResponse:
         name: [_provider_summary(providers[i]) for i in _by_name(ids, providers)]
         for name, ids in sorted(serving.items())
     }
+    # Every provider, for limiting a key to some of them.
+    out["all_providers"] = [
+        _provider_summary(providers[i]) for i in _by_name(set(providers), providers)
+    ]
     return JSONResponse(jsonable_encoder(out))
 
 
@@ -292,14 +304,19 @@ async def get_my_key(request: Request, key_id: int) -> JSONResponse:
 @router.patch("/api/my-keys/{key_id:int}")
 async def edit_my_key(request: Request, key_id: int) -> JSONResponse:
     """Change the key's label, routing_mode, allow_fallback,
-    session_affinity, strict_pins or allowed models. Locality and the spend cap are an
-    administrator's."""
+    session_affinity, strict_pins, allowed models or allowed providers.
+    Locality and the spend cap are an administrator's."""
     owner = _owner_id(request)
     body = await deps.json_body(request)
     edits = key_edits(body, OWNER_KEY_FIELDS)
     db = deps.get_db()
     await _only_tighter(db, key_id, owner, edits)
     access = await parse_access(db, body["allowed"]) if "allowed" in body else None
+    providers = (
+        await parse_provider_access(db, body["allowed_providers"])
+        if "allowed_providers" in body
+        else None
+    )
     expiry = (
         self_issued_expiry(parse_expiry(body["expires_at"]))
         if "expires_at" in body
@@ -313,11 +330,15 @@ async def edit_my_key(request: Request, key_id: int) -> JSONResponse:
         edits["expires_at"] = expiry
     if "allowed" in body:
         edits["allowed"] = body["allowed"]
+    if "allowed_providers" in body:
+        edits["allowed_providers"] = body["allowed_providers"]
     await audit.record(
         request, "api_key.update", ("api_key", key_id), audit.changes(before, edits)
     )
     if access is not None:
         await store_access(db, key_id, access)
+    if "allowed_providers" in body:
+        await store_provider_access(db, key_id, providers)
     return JSONResponse(jsonable_encoder(await _own_key(owner, key_id)))
 
 
@@ -416,6 +437,11 @@ async def set_my_key_pin(request: Request, key_id: int) -> JSONResponse:
             status_code=400,
             detail=f"Provider {provider.name} is {provider.locality}; "
             f"this key may only use {locality} providers",
+        )
+    if not await provider_allowed(db, key_id, provider_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"This API key may not use provider {provider.name}",
         )
     if not await _key_may_use(db, key_id, model_name):
         raise HTTPException(

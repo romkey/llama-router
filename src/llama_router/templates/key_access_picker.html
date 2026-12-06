@@ -1,9 +1,13 @@
-{#- Picker for the models and model groups an API key may use.
+{#- Pickers for the models, model groups and providers an API key may use.
 
-    key_access_fields(prefix) renders the fields; key_access_script() the
-    shared JavaScript, once per page. KeyAccess.render(prefix, allowed) fills
-    a picker (allowed: null for any model, or {models, groups}) and
-    KeyAccess.value(prefix) reads it back in the same shape. -#}
+    key_access_fields(prefix) renders the model fields, key_provider_fields(prefix)
+    the provider fields; key_access_script() the shared JavaScript, once per
+    page. KeyAccess.render(prefix, allowed) fills a model picker (allowed:
+    null for any model, or {models, groups}) and KeyAccess.value(prefix)
+    reads it back in the same shape. KeyAccess.renderProviders(prefix,
+    allowedProviders) fills a provider picker (null for any provider, or
+    [{id, name}]) and KeyAccess.providersValue(prefix) reads it back as null
+    or [ids]. -#}
 
 {% macro key_access_fields(prefix) %}
 <fieldset class="mb-2" id="{{ prefix }}-access">
@@ -35,6 +39,28 @@
 </fieldset>
 {% endmacro %}
 
+{% macro key_provider_fields(prefix) %}
+<fieldset class="mb-2" id="{{ prefix }}-providers">
+    <legend class="form-label small text-muted mb-1">Providers this key can use</legend>
+    <div class="form-check form-check-inline">
+        <input class="form-check-input" type="radio" name="{{ prefix }}-providers-mode" id="{{ prefix }}-providers-all" value="all" checked onchange="KeyAccess.toggleProviders('{{ prefix }}')">
+        <label class="form-check-label" for="{{ prefix }}-providers-all">All providers</label>
+    </div>
+    <div class="form-check form-check-inline">
+        <input class="form-check-input" type="radio" name="{{ prefix }}-providers-mode" id="{{ prefix }}-providers-some" value="some" onchange="KeyAccess.toggleProviders('{{ prefix }}')">
+        <label class="form-check-label" for="{{ prefix }}-providers-some">Only these</label>
+    </div>
+    <div id="{{ prefix }}-providers-picker" class="border rounded p-2 mt-1 d-none">
+        <div id="{{ prefix }}-providers-list" class="small mb-2" style="max-height: 10rem; overflow-y: auto"></div>
+        <div class="form-text mt-0">
+            Requests with this key go only to these providers. If none of them
+            can serve a request, it is refused (503); it never falls back to
+            another provider. The key's local or cloud limit still applies.
+        </div>
+    </div>
+</fieldset>
+{% endmacro %}
+
 {% macro key_access_script() %}
 <script>
 var KeyAccess = (function() {
@@ -49,10 +75,60 @@ var KeyAccess = (function() {
     function load() {
         if (!choices) {
             choices = fetch('/api/my-keys/allowable').then(function(r) {
-                return r.ok ? r.json() : {groups: [], models: []};
-            }).catch(function() { return {groups: [], models: []}; });
+                return r.ok ? r.json() : {groups: [], models: [], all_providers: []};
+            }).catch(function() { return {groups: [], models: [], all_providers: []}; });
         }
         return choices;
+    }
+
+    // Set the provider picker to *allowed* (null: any provider) and fill it.
+    function renderProviders(prefix, allowed) {
+        document.getElementById(prefix + '-providers-' + (allowed ? 'some' : 'all')).checked = true;
+        document.getElementById(prefix + '-providers-picker').classList.toggle('d-none', !allowed);
+        return fillProviders(prefix, allowed);
+    }
+
+    function fillProviders(prefix, allowed) {
+        var picker = document.getElementById(prefix + '-providers-picker');
+        picker.dataset.filled = '1';
+        var want = {};
+        (allowed || []).forEach(function(p) { want[p.id] = p; });
+        return load().then(function(c) {
+            var all = (c.all_providers || []).slice();
+            var seen = {};
+            all.forEach(function(p) { seen[p.id] = true; });
+            // A provider the key holds that this user can't list still shows.
+            Object.keys(want).forEach(function(id) {
+                if (!seen[id]) all.push({id: want[id].id, name: want[id].name || ('provider ' + id), locality: null});
+            });
+            var list = document.getElementById(prefix + '-providers-list');
+            list.innerHTML = all.length ? all.map(function(p) {
+                var label = p.name + (p.locality ? ' (' + p.locality + ')' : '');
+                return box(prefix, 'provider', p.id, label, '', want[p.id]);
+            }).join('') : '<span class="text-muted">No providers yet.</span>';
+        });
+    }
+
+    function toggleProviders(prefix) {
+        var some = document.getElementById(prefix + '-providers-some').checked;
+        var picker = document.getElementById(prefix + '-providers-picker');
+        picker.classList.toggle('d-none', !some);
+        if (some && !picker.dataset.filled) fillProviders(prefix, null);
+    }
+
+    function providersValue(prefix) {
+        if (!document.getElementById(prefix + '-providers-some').checked) return null;
+        var ids = [];
+        document.querySelectorAll('#' + prefix + '-providers-list input[type="checkbox"]:checked').forEach(function(el) {
+            ids.push(parseInt(el.value, 10));
+        });
+        return ids;
+    }
+
+    function providerSummary(k) {
+        if (!k.restrict_providers) return 'all providers';
+        var n = k.allowed_provider_count || 0;
+        return n ? n + (n === 1 ? ' provider' : ' providers') : 'no providers';
     }
 
     function box(prefix, kind, value, label, title, checked) {
@@ -144,7 +220,8 @@ var KeyAccess = (function() {
         return parts.length ? parts.join(', ') : 'none';
     }
 
-    return {render: render, toggle: toggle, filter: filter, addModel: addModel, value: value, summary: summary, load: load};
+    return {render: render, toggle: toggle, filter: filter, addModel: addModel, value: value, summary: summary, load: load,
+            renderProviders: renderProviders, toggleProviders: toggleProviders, providersValue: providersValue, providerSummary: providerSummary};
 })();
 </script>
 {% endmacro %}

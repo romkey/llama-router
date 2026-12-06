@@ -39,7 +39,15 @@ from ..form_values import (
     key_edits,
     strict_pins_flag,
 )
-from ..key_access import UNRESTRICTED, parse_access, store_access, with_access
+from ..key_access import (
+    UNRESTRICTED,
+    parse_access,
+    parse_provider_access,
+    provider_allowed,
+    store_access,
+    store_provider_access,
+    with_access,
+)
 from ..pages import _require_admin
 from .workers import _iso
 
@@ -253,6 +261,7 @@ async def api_generate_key(request: Request):
     # Admins may issue keys that never expire.
     expires_at = parse_expiry(body.get("expires_at"))
     access = await parse_access(db, body.get("allowed"))
+    providers = await parse_provider_access(db, body.get("allowed_providers"))
     plaintext, hashed = await new_api_key()
 
     key_id = await db.create_api_key(
@@ -268,6 +277,8 @@ async def api_generate_key(request: Request):
     )
     if access is not UNRESTRICTED:
         await store_access(db, key_id, access)
+    if providers is not None:
+        await store_provider_access(db, key_id, providers)
     if expires_at is not None:
         await db.set_api_key_expiry(key_id, expires_at)
     return JSONResponse(
@@ -282,6 +293,7 @@ async def api_generate_key(request: Request):
             "session_affinity": session_affinity,
             "locality": locality,
             "strict_pins": strict_pins,
+            "allowed_providers": None if providers is None else list(providers),
         }
     )
 
@@ -301,13 +313,19 @@ async def api_get_key(key_id: int):
 @router.patch("/api/keys/{key_id:int}")
 async def api_update_key(key_id: int, request: Request):
     """Change any of label, routing_mode, allow_fallback, session_affinity,
-    locality, daily_spend_cap_usd, strict_pins and allowed (the models and
-    groups the key may use; null for any); fields left out stay as they are.
-    Works on keys users issued themselves too."""
+    locality, daily_spend_cap_usd, strict_pins, allowed (the models and
+    groups the key may use; null for any) and allowed_providers (the
+    provider ids it may use; null for any); fields left out stay as they
+    are. Works on keys users issued themselves too."""
     db = deps.get_db()
     body = await deps.json_body(request)
     edits = key_edits(body, ADMIN_KEY_FIELDS)
     access = await parse_access(db, body["allowed"]) if "allowed" in body else None
+    providers = (
+        await parse_provider_access(db, body["allowed_providers"])
+        if "allowed_providers" in body
+        else None
+    )
     # Validated before anything is saved, so a bad date changes nothing.
     expiry = parse_expiry(body["expires_at"]) if "expires_at" in body else None
     before = await db.get_api_key(key_id)
@@ -318,11 +336,15 @@ async def api_update_key(key_id: int, request: Request):
         edits["expires_at"] = expiry
     if access is not None:
         edits["allowed"] = body["allowed"]
+    if "allowed_providers" in body:
+        edits["allowed_providers"] = body["allowed_providers"]
     await audit.record(
         request, "api_key.update", ("api_key", key_id), audit.changes(before, edits)
     )
     if access is not None:
         await store_access(db, key_id, access)
+    if "allowed_providers" in body:
+        await store_provider_access(db, key_id, providers)
     key = await db.get_api_key(key_id)
     if key is None:
         raise HTTPException(status_code=404, detail="API key not found")
@@ -423,6 +445,11 @@ async def api_set_key_pin(key_id: int, request: Request):
     provider = await db.get_provider(provider_id)
     if provider is None:
         raise HTTPException(status_code=404, detail="Provider not found")
+    if not await provider_allowed(db, key_id, provider_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"This API key may not use provider {provider.name}",
+        )
     await db.set_api_key_model_pin(key_id, model_name, provider_id)
     return JSONResponse({"ok": True})
 

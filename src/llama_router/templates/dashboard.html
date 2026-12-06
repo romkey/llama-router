@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "status_macros.html" import status_badge, live_mark, key_status_badge %}
-{% from "key_access_picker.html" import key_access_fields, key_access_script %}
+{% from "key_access_picker.html" import key_access_fields, key_provider_fields, key_access_script %}
 {% from "key_usage.html" import key_usage_card %}
 {% block title %}Dashboard - llama-router{% endblock %}
 
@@ -836,6 +836,7 @@
                                         <option value="cloud" {% if k.locality == 'cloud' %}selected{% endif %}>cloud only</option>
                                     </select>
                                     {% endif %}
+                                    {% if k.restrict_providers %}<span class="badge bg-info text-dark mt-1" title="Only these providers serve this key; nothing falls back to others">{{ k.allowed_provider_count }} provider{{ '' if k.allowed_provider_count == 1 else 's' }}</span>{% endif %}
                                 </td>
                                 <td class="small text-nowrap" data-sort-value="{{ k.spent_today_usd or 0 }}">
                                     ${{ "%.2f" | format(k.spent_today_usd or 0) }}
@@ -943,6 +944,7 @@
                                 <div class="form-text" id="new-key-expires-help">Blank: never. An expired key gets 401 until renewed; it is kept.</div>
                             </div>
                             {{ key_access_fields('new-key') }}
+                            {{ key_provider_fields('new-key') }}
                             <div class="form-check form-switch mb-2">
                                 <input class="form-check-input" type="checkbox" role="switch" id="new-key-strict" aria-describedby="new-key-strict-help">
                                 <label class="form-check-label" for="new-key-strict">Pins are strict</label>
@@ -2164,6 +2166,7 @@
                     <div class="form-text" id="edit-key-strict-help">Off: if the pinned provider is unavailable, another provider serves the model. On: the request is refused with 503.</div>
                 </div>
                 {{ key_access_fields('edit-key') }}
+                {{ key_provider_fields('edit-key') }}
                 <div id="edit-key-status" class="small text-danger" role="status"></div>
             </div>
             <div class="modal-footer">
@@ -3208,7 +3211,7 @@ function generateApiKey() {
     fetch('/api/keys/generate', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({routing_mode: mode, allow_fallback: allowFallback, session_affinity: affinity, locality: locality, daily_spend_cap_usd: cap, label: label, strict_pins: document.getElementById('new-key-strict').checked, expires_at: document.getElementById('new-key-expires').value || null, allowed: KeyAccess.value('new-key')})
+        body: JSON.stringify({routing_mode: mode, allow_fallback: allowFallback, session_affinity: affinity, locality: locality, daily_spend_cap_usd: cap, label: label, strict_pins: document.getElementById('new-key-strict').checked, expires_at: document.getElementById('new-key-expires').value || null, allowed: KeyAccess.value('new-key'), allowed_providers: KeyAccess.providersValue('new-key')})
     })
     .then(function(r) {
         if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || 'Failed'); });
@@ -3317,7 +3320,7 @@ function openKeyEdit(keyId, keyPrefix) {
         document.getElementById('edit-key-rpm').value = k.requests_per_minute == null ? '' : k.requests_per_minute;
         document.getElementById('edit-key-affinity').value =
             k.session_affinity == null ? 'default' : (k.session_affinity ? 'on' : 'off');
-        return KeyAccess.render('edit-key', k.allowed);
+        return Promise.all([KeyAccess.render('edit-key', k.allowed), KeyAccess.renderProviders('edit-key', k.allowed_providers)]);
     }).then(function() {
         if (_editKeyId !== keyId) return;
         status.textContent = '';
@@ -3343,7 +3346,8 @@ function saveKeyEdit() {
             requests_per_minute: document.getElementById('edit-key-rpm').value || null,
             session_affinity: document.getElementById('edit-key-affinity').value,
             strict_pins: document.getElementById('edit-key-strict').checked,
-            allowed: KeyAccess.value('edit-key')
+            allowed: KeyAccess.value('edit-key'),
+            allowed_providers: KeyAccess.providersValue('edit-key')
         })
     }).then(function(r) {
         if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || 'Failed to save'); });

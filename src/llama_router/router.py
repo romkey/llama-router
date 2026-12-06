@@ -155,7 +155,7 @@ class PinUnavailableError(Exception):
         outside_locality: bool = False,
     ):
         self.model = model
-        self.provider_id = provider_id
+        self.provider_id: int | None = provider_id
         self.reason = reason
         # The pinned provider serves the model but is outside the key's
         # locality: for a key past its spend cap (narrowed to local), that
@@ -165,6 +165,29 @@ class PinUnavailableError(Exception):
             f"Model '{model}' is pinned to provider {provider_id}, which is "
             f"unavailable ({reason}); this API key's pins are strict"
         )
+
+
+class ProvidersUnavailableError(PinUnavailableError):
+    """A key limited to some providers asked for a model none of them can
+    serve right now, though another provider could. The request is refused
+    (HTTP 503), never routed to a provider outside the key's list."""
+
+    def __init__(
+        self,
+        model: str,
+        reason: str,
+        *,
+        outside_locality: bool = False,
+    ):
+        Exception.__init__(
+            self,
+            f"Model '{model}' is unavailable on this API key's providers "
+            f"({reason}); this key is never routed to other providers",
+        )
+        self.model = model
+        self.provider_id = None
+        self.reason = reason
+        self.outside_locality = outside_locality
 
 
 @dataclass(slots=True)
@@ -195,6 +218,10 @@ class RoutingPreferences:
     hub_provider: int | None = None
     # The models and groups the API key may use; None: any.
     access: ModelAccess | None = None
+    # The providers the API key may use (None: any). Nothing else serves
+    # it: when none of them can, the request is refused
+    # (ProvidersUnavailableError) rather than sent elsewhere.
+    allowed_providers: frozenset[int] | None = None
     # The dashboard user who issued the key (or is chatting); their quotas
     # apply across all their keys. None for ownerless keys.
     owner_user_id: int | None = None
@@ -555,6 +582,7 @@ class Router:
         locality = preferences.locality if preferences else None
         hub_only = bool(preferences and preferences.hub_only)
         access = preferences.access if preferences else None
+        allowed = preferences.allowed_providers if preferences else None
         owner = preferences.owner_user_id if preferences else None
         # The owner's private group of this name, if any: one lookup.
         target = table.resolve(owner, model_name)
@@ -582,11 +610,24 @@ class Router:
                 pins,
                 access,
                 strict,
+                allowed,
             )
         if mode == "chaos" and not (pins and model_name in pins) and not private:
-            return self._route_chaos(
-                table, model_name, path, locality, hub_only, access, exclude
+            picked = self._route_chaos(
+                table, model_name, path, locality, hub_only, access, exclude, allowed
             )
+            # Would another provider have taken it? Then say why not.
+            if (
+                picked is None
+                and allowed is not None
+                and self._route_chaos(
+                    table, model_name, path, locality, hub_only, access, exclude
+                )
+            ):
+                raise ProvidersUnavailableError(
+                    model_name, "none of them is online with a model it may use"
+                )
+            return picked
         if mode not in MODES:
             mode = DEFAULT_MODE
 
@@ -595,11 +636,14 @@ class Router:
         else:
             chain = table.chain(model_name)
         active = self._pm.active_requests
+        # Models walked, for the refusal of a key limited to some providers.
+        considered: list[str] = []
 
         for candidate_model in chain:
             if candidate_model != target and not table.allows(access, candidate_model):
                 # A fallback never takes a key to a model it may not use.
                 continue
+            considered.append(candidate_model)
             if pins:
                 pid = pins.get(candidate_model)
                 if pid is not None:
@@ -611,11 +655,14 @@ class Router:
                         pinned = None
                     elif pinned is None:
                         why = "it does not serve the model on this endpoint now"
-                    elif not _eligible(pinned.provider, locality, hub_only):
-                        # The key's locality outranks its pin: never send a
-                        # local-only key's request to a cloud provider, nor a
-                        # hub's request to a provider kept from it.
-                        why = _why_ineligible(pinned.provider, locality, hub_only, "it")
+                    elif not _eligible(pinned.provider, locality, hub_only, allowed):
+                        # The key's locality and providers outrank its pin:
+                        # never send a local-only key's request to a cloud
+                        # provider, a key's request to a provider it may not
+                        # use, nor a hub's request to a provider kept from it.
+                        why = _why_ineligible(
+                            pinned.provider, locality, hub_only, "it", allowed
+                        )
                         outside = not _locality_ok(pinned.provider, locality)
                         logger.warning("Pin for %s ignored: %s", candidate_model, why)
                         pinned = None
@@ -640,7 +687,7 @@ class Router:
                             _group_of(table, candidate_model),
                         )
             ranked = table.ranked_excluding(
-                candidate_model, path, mode, locality, hub_only, exclude
+                candidate_model, path, mode, locality, hub_only, exclude, allowed
             )
             if not ranked:
                 continue
@@ -741,6 +788,10 @@ class Router:
             )
             result.affinity = weighing
             return result
+        if allowed is not None and table.served_by_any(considered, path):
+            raise _restricted_refusal(
+                table, model_name, considered, path, locality, allowed, exclude
+            )
         return None
 
     def _weigh(
@@ -789,16 +840,29 @@ class Router:
         request would get.
         """
         table = await self.current_table()
+        refusal: ProvidersUnavailableError | None = None
         try:
             decision = self.route_with(
                 table, model_name, endpoint, preferences, session=session, record=False
             )
+        except ProvidersUnavailableError as exc:
+            # The steps show each provider the key may not use as excluded.
+            decision = None
+            refusal = exc
         except PinUnavailableError:
             # explain_with walks to the same refused pin and says so.
             decision = None
-        return self.explain_with(
+        out = self.explain_with(
             table, decision, model_name, endpoint, preferences, session=session
         )
+        if refusal is not None and "refused" not in out:
+            out["refused"] = {
+                "status": 503,
+                "model": model_name,
+                "reason": refusal.reason,
+            }
+            out["summary"] = f"Refused (HTTP 503): {refusal}."
+        return out
 
     def explain_with(
         self,
@@ -819,6 +883,7 @@ class Router:
         locality = preferences.locality if preferences else None
         hub_only = bool(preferences and preferences.hub_only)
         strict = bool(preferences and preferences.strict_pins)
+        allowed = preferences.allowed_providers if preferences else None
         out: dict[str, Any] = {
             "request": {
                 "model": model_name,
@@ -833,6 +898,7 @@ class Router:
                 "allow_fallback": allow_fallback,
                 "pins": pins,
                 "strict_pins": strict,
+                "allowed_providers": None if allowed is None else sorted(allowed),
                 "session_affinity": affinity_on,
             },
             "table_version": table.version,
@@ -869,16 +935,16 @@ class Router:
 
         if target != model_name:
             return self._explain_private(
-                out, table, decision, model_name, target, path, protocol, bound
+                out, table, decision, model_name, target, path, protocol, bound, allowed
             )
 
         if mode == "chaos" and model_name not in pins:
             out["chaos_pool"] = [
-                {"provider_id": p.id, "provider": p.name, "models": allowed}
+                {"provider_id": p.id, "provider": p.name, "models": usable}
                 for p, models in table.chaos.get(protocol, ())
-                if _eligible(p, locality, hub_only)
+                if _eligible(p, locality, hub_only, allowed)
                 and (
-                    allowed := [
+                    usable := [
                         m for m in models if table.chaos_allows(access, p.id, m, path)
                     ]
                 )
@@ -937,6 +1003,7 @@ class Router:
                 hub_only,
                 chosen_model,
                 strict,
+                allowed,
             )
             out["steps"].append(step)
             if step.get("refused"):
@@ -968,6 +1035,7 @@ class Router:
         path: str,
         protocol: str | None,
         bound: Binding | None,
+        allowed: frozenset[int] | None = None,
     ) -> dict[str, Any]:
         """The rest of :meth:`explain_with` for the owner's private group
         *model_name*, filed under *target*: one step, without pins, fallbacks
@@ -990,6 +1058,7 @@ class Router:
             request["locality"] if request["locality"] != "any" else None,
             request["hub_only"],
             decision.model_key if decision is not None else None,
+            allowed=allowed,
         )
         step["model"] = model_name
         step["group"] = {"name": model_name, "members": members, "private": True}
@@ -1012,13 +1081,14 @@ class Router:
         hub_only: bool = False,
         chosen_model: str | None = None,
         strict: bool = False,
+        allowed: frozenset[int] | None = None,
     ) -> dict[str, Any]:
         step: dict[str, Any] = {"model": model, "pinned_provider_id": None}
         if table.is_group(model):
             step["group"] = {"name": model, "members": list(table.groups[model])}
         rows: list[dict[str, Any]] = []
         all_cands = table.all_candidates.get((model, path), ())
-        ranked = table.ranked_for(model, path, mode, locality, hub_only)
+        ranked = table.ranked_for(model, path, mode, locality, hub_only, allowed)
         ready = self._not_busy(ranked)
         level = queue_level(mode)
         roomy = self._with_room(ready, level)
@@ -1033,10 +1103,10 @@ class Router:
             here = [c for c in all_cands if c.provider_id == pid]
             pinned = min(here, key=lambda c: (c.tier, c.scores[mode])) if here else None
             if pinned is not None and not _eligible(
-                pinned.provider, locality, hub_only
+                pinned.provider, locality, hub_only, allowed
             ):
                 step["pin_ignored"] = _why_ineligible(
-                    pinned.provider, locality, hub_only, pinned.provider.name
+                    pinned.provider, locality, hub_only, pinned.provider.name, allowed
                 )
                 pinned = None
         # A strict pin that can't be honoured refuses the request outright.
@@ -1063,9 +1133,13 @@ class Router:
                     and bound.matches(c.provider_id, c.model),
                 }
             )
-            if not _eligible(c.provider, locality, hub_only):
-                row["excluded"] = _why_ineligible(c.provider, locality, hub_only)
-                if not _locality_ok(c.provider, locality):
+            if not _eligible(c.provider, locality, hub_only, allowed):
+                row["excluded"] = _why_ineligible(
+                    c.provider, locality, hub_only, allowed=allowed
+                )
+                if _provider_ok(c.provider, allowed) and not _locality_ok(
+                    c.provider, locality
+                ):
                     skipped += 1
             elif refused:
                 row["excluded"] = (
@@ -1160,6 +1234,11 @@ class Router:
             if pid is not None:
                 step["outcome"] = (
                     "pinned provider is unavailable and no other provider serves it"
+                )
+            if allowed is not None and all_cands:
+                step["outcome"] = (
+                    "none of this key's providers can serve it, and the key is "
+                    "never routed to others"
                 )
         rank = {id(r): i + 1 for i, r in enumerate(eligible)}
         for r in rows:
@@ -1285,14 +1364,19 @@ class Router:
         pins: dict[str, int] | None = None,
         access: ModelAccess | None = None,
         strict: bool = False,
+        allowed: frozenset[int] | None = None,
     ) -> RouteResult | None:
         """Route to the one provider the hub asked for, or nowhere.
 
         The worker's API key still has its say: a model it pins to another
-        provider, or may not use, is not served by this one. With strict
-        pins, such a model is refused rather than tried further down the
-        fallback chain.
+        provider, or may not use, is not served by this one, and a key
+        limited to other providers is refused. With strict pins, such a
+        model is refused rather than tried further down the fallback chain.
         """
+        if allowed is not None and pid not in allowed:
+            raise ProvidersUnavailableError(
+                model_name, f"the hub asked for provider {pid}, which it may not use"
+            )
         chain = table.chain(model_name) if allow_fallback else (model_name,)
         for candidate_model in chain:
             if not table.allows(access, candidate_model):
@@ -1377,13 +1461,18 @@ class Router:
         hub_only: bool = False,
         access: ModelAccess | None = None,
         exclude: frozenset[int] = frozenset(),
+        allowed: frozenset[int] | None = None,
     ) -> RouteResult | None:
-        """Chaos mode: pick a random online provider and random eligible model
-        (one the key may use), other than the providers in *exclude*."""
+        """Chaos mode: pick a random online provider (one of *allowed*, when
+        given) and random eligible model (one the key may use), other than
+        the providers in *exclude*."""
         protocol = ENDPOINTS[path][0]
         entries = []
         for provider, models in table.chaos.get(protocol, ()):
-            if not _eligible(provider, locality, hub_only) or provider.id in exclude:
+            if (
+                not _eligible(provider, locality, hub_only, allowed)
+                or provider.id in exclude
+            ):
                 continue
             if (
                 path in PASSTHROUGH_ONLY
@@ -1449,17 +1538,69 @@ def _locality_ok(provider: Provider, locality: str | None) -> bool:
     return locality is None or provider.locality == locality
 
 
-def _eligible(provider: Provider, locality: str | None, hub_only: bool) -> bool:
-    """The request's key locality and hub scope allow *provider*."""
-    return _locality_ok(provider, locality) and (provider.hub_shared or not hub_only)
+def _provider_ok(provider: Provider, allowed: frozenset[int] | None) -> bool:
+    return allowed is None or provider.id in allowed
+
+
+def _eligible(
+    provider: Provider,
+    locality: str | None,
+    hub_only: bool,
+    allowed: frozenset[int] | None = None,
+) -> bool:
+    """The request's key locality, key providers and hub scope allow
+    *provider*."""
+    return (
+        _provider_ok(provider, allowed)
+        and _locality_ok(provider, locality)
+        and (provider.hub_shared or not hub_only)
+    )
 
 
 def _why_ineligible(
-    provider: Provider, locality: str | None, hub_only: bool, subject: str = "provider"
+    provider: Provider,
+    locality: str | None,
+    hub_only: bool,
+    subject: str = "provider",
+    allowed: frozenset[int] | None = None,
 ) -> str:
+    if not _provider_ok(provider, allowed):
+        return f"{subject} is not one of the key's providers"
     if not _locality_ok(provider, locality):
         return f"{subject} is {provider.locality}; the key requires {locality}"
     return f"{subject} is not shared with the hub"
+
+
+def _restricted_refusal(
+    table: RoutingTable,
+    model: str,
+    models: list[str],
+    path: str,
+    locality: str | None,
+    allowed: frozenset[int],
+    exclude: frozenset[int],
+) -> ProvidersUnavailableError:
+    """Why a key limited to *allowed* got nothing for *models*, which some
+    other provider serves."""
+    mine = [
+        c
+        for m in models
+        for c in table.all_candidates.get((m, path), ())
+        if c.provider_id in allowed
+    ]
+    if not mine:
+        return ProvidersUnavailableError(
+            model, "none of them serves it on this endpoint now"
+        )
+    if all(c.provider_id in exclude for c in mine):
+        return ProvidersUnavailableError(model, "they already failed this request")
+    outside = any(not _locality_ok(c.provider, locality) for c in mine)
+    reason = (
+        f"those that serve it are not {locality}"
+        if outside
+        else "those that serve it are not shared with the hub"
+    )
+    return ProvidersUnavailableError(model, reason, outside_locality=outside)
 
 
 def _summary(out: dict[str, Any], requested: str) -> str:

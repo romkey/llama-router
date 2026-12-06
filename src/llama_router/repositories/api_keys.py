@@ -166,23 +166,26 @@ class ApiKeyRepository(Repository):
             "k.id, k.key_prefix, k.routing_mode, k.allow_fallback, k.session_affinity, "
             "k.locality, k.daily_spend_cap_usd, k.created_at, k.last_used_at, "
             "k.owner_user_id, k.label, k.restrict_models, k.strict_pins, "
-            "k.daily_token_limit, k.requests_per_minute, "
+            "k.restrict_providers, k.daily_token_limit, k.requests_per_minute, "
             "k.expires_at, k.renewal_requested_at, k.renewal_denied_reason, "
             "k.paused_at, k.paused_by_user_id, k.pause_locked, k.pause_reason, "
             "u.username AS owner_username, "
             "COUNT(DISTINCT p.id) AS pin_count, "
             "COUNT(DISTINCT a.model_name) AS allowed_model_count, "
-            "COUNT(DISTINCT a.group_id) AS allowed_group_count "
+            "COUNT(DISTINCT a.group_id) AS allowed_group_count, "
+            "COUNT(DISTINCT ap.provider_id) AS allowed_provider_count "
             "FROM api_keys k "
             "LEFT JOIN api_key_model_pins p ON p.api_key_id = k.id "
             "LEFT JOIN api_key_allowed_models a ON a.api_key_id = k.id "
+            "LEFT JOIN api_key_allowed_providers ap ON ap.api_key_id = k.id "
             "LEFT JOIN dashboard_users u ON u.id = k.owner_user_id "
             + where
             + "GROUP BY k.id, k.key_prefix, k.routing_mode, k.allow_fallback, "
             "k.session_affinity, k.locality, k.daily_spend_cap_usd, k.created_at, "
             "k.last_used_at, k.owner_user_id, k.label, k.restrict_models, "
-            "k.strict_pins, k.daily_token_limit, k.requests_per_minute, "
-            "k.expires_at, k.renewal_requested_at, k.renewal_denied_reason, "
+            "k.strict_pins, k.restrict_providers, k.daily_token_limit, "
+            "k.requests_per_minute, k.expires_at, k.renewal_requested_at, "
+            "k.renewal_denied_reason, "
             "k.paused_at, k.paused_by_user_id, k.pause_locked, k.pause_reason, "
             "u.username "
             "ORDER BY k.created_at DESC, k.id DESC",
@@ -212,6 +215,8 @@ class ApiKeyRepository(Repository):
                 **_lifecycle(r),
                 "allowed_model_count": int(r["allowed_model_count"] or 0),
                 "allowed_group_count": int(r["allowed_group_count"] or 0),
+                "restrict_providers": bool(r["restrict_providers"]),
+                "allowed_provider_count": int(r["allowed_provider_count"] or 0),
             }
             for r in rows
         ]
@@ -568,6 +573,64 @@ class ApiKeyRepository(Repository):
                         "VALUES (?, ?)",
                         key_id,
                         gid,
+                    )
+        return True
+
+    async def get_api_key_provider_access(self, key_id: int) -> dict[str, Any] | None:
+        """Which providers the key may use: ``{"restricted": bool,
+        "providers": [{"id", "name"}]}``. Not restricted means any provider,
+        and then the list is empty. None if there is no such key."""
+        row = await self._select_one(
+            "SELECT restrict_providers FROM api_keys WHERE id = ?", (key_id,)
+        )
+        if row is None:
+            return None
+        rows = await self._select_all(
+            "SELECT ap.provider_id, p.name "
+            "FROM api_key_allowed_providers ap "
+            "JOIN providers p ON p.id = ap.provider_id "
+            "WHERE ap.api_key_id = ? "
+            "ORDER BY p.name, ap.provider_id",
+            (key_id,),
+        )
+        return {
+            "restricted": bool(row["restrict_providers"]),
+            "providers": [
+                {"id": int(r["provider_id"]), "name": r["name"]} for r in rows
+            ],
+        }
+
+    @_notifies(CHANGE_API_KEYS)
+    async def set_api_key_provider_access(
+        self, key_id: int, restricted: bool, provider_ids: list[int]
+    ) -> bool:
+        """Replace the providers the key may use, in one transaction.
+        Unrestricted keys keep no list. Returns whether the key exists."""
+        sf = self._require_session_factory()
+        async with sf() as session, session.begin():
+
+            async def run(sql: str, *params: Any) -> None:
+                stmt, bind = qmark(sql, *params)
+                await session.execute(stmt, bind)
+
+            stmt, bind = qmark("SELECT id FROM api_keys WHERE id = ?", key_id)
+            if (await session.execute(stmt, bind)).first() is None:
+                return False
+            await run(
+                "UPDATE api_keys SET restrict_providers = ? WHERE id = ?",
+                int(restricted),
+                key_id,
+            )
+            await run(
+                "DELETE FROM api_key_allowed_providers WHERE api_key_id = ?", key_id
+            )
+            if restricted:
+                for pid in dict.fromkeys(provider_ids):
+                    await run(
+                        "INSERT INTO api_key_allowed_providers "
+                        "(api_key_id, provider_id) VALUES (?, ?)",
+                        key_id,
+                        pid,
                     )
         return True
 
