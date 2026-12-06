@@ -251,6 +251,7 @@ async def _resolve_key(
         daily_spend_cap_usd=record.get("daily_spend_cap_usd"),
         decision_policy=await _decision_policy(db, int(record["id"])),
         access=await model_access(db, int(record["id"])),
+        allowed_providers=await provider_access(db, int(record["id"])),
         owner_user_id=owner,
         daily_token_limit=record.get("daily_token_limit"),
         requests_per_minute=record.get("requests_per_minute"),
@@ -285,6 +286,14 @@ async def model_access(db: Database, key_id: int) -> ModelAccess | None:
         models=frozenset(access["models"]),
         groups=frozenset(str(g["name"]) for g in access["groups"]),
     )
+
+
+async def provider_access(db: Database, key_id: int) -> frozenset[int] | None:
+    """The providers the key may use, or None for any."""
+    access = await db.get_api_key_provider_access(key_id)
+    if access is None or not access["restricted"]:
+        return None
+    return frozenset(int(p["id"]) for p in access["providers"])
 
 
 async def _decision_policy(db: Database, key_id: int) -> DecisionPolicy | None:

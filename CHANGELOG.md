@@ -7,6 +7,16 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+### Added
+
+- **API keys limited to some providers**: when creating or editing a key
+  (on the API Keys tab or on My API keys), choose which providers it may
+  use (`allowed_providers` in the API). The key's requests go only to
+  those providers, ranked among themselves in the routing table; when none
+  of them can serve a request it is refused with 503 rather than sent to
+  another provider, whatever the key's fallback setting. Failover, chaos
+  mode, pins and the Route Explorer respect the list.
+
 ## [0.34.2] - 2026-11-27
 
 ### Fixed

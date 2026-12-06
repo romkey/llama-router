@@ -628,6 +628,15 @@ class RoutingTable:
     ranked_for_hub: dict[tuple[str, str, str, str | None], tuple[Candidate, ...]] = (
         field(default_factory=dict)
     )
+    # The same for API keys limited to some providers: (model, endpoint,
+    # mode, locality, hub only, the key's providers). The best tier is
+    # chosen among those providers only, so a key never waits on a tier
+    # its providers are not in. Also filled on first lookup; one entry per
+    # distinct provider set and model asked for.
+    ranked_for_providers: dict[
+        tuple[str, str, str, str | None, bool, frozenset[int]],
+        tuple[Candidate, ...],
+    ] = field(default_factory=dict)
     chains: dict[str, tuple[str, ...]] = field(default_factory=dict)
     chaos: dict[str | None, tuple[tuple[Provider, tuple[str, ...]], ...]] = field(
         default_factory=dict
@@ -792,9 +801,15 @@ class RoutingTable:
         mode: str,
         locality: str | None = None,
         hub_only: bool = False,
+        providers: frozenset[int] | None = None,
     ) -> tuple[Candidate, ...]:
-        """Ranked candidates, limited to *locality* when given and to
-        providers shared with the hub when *hub_only*."""
+        """Ranked candidates, limited to *locality* when given, to
+        providers shared with the hub when *hub_only*, and to the API key's
+        *providers* when given (None: any)."""
+        if providers is not None:
+            return self._ranked_within(
+                model, endpoint, mode, locality, hub_only, providers
+            )
         if not hub_only and locality is None:
             return self.ranked.get((model, endpoint, mode), ())
         memo = self.ranked_for_hub if hub_only else self.ranked_by_locality
@@ -822,6 +837,41 @@ class RoutingTable:
         memo[key] = ranked
         return ranked
 
+    def _ranked_within(
+        self,
+        model: str,
+        endpoint: str,
+        mode: str,
+        locality: str | None,
+        hub_only: bool,
+        providers: frozenset[int],
+    ) -> tuple[Candidate, ...]:
+        """:meth:`ranked_for` for a key limited to *providers*: ranked
+        among those alone, memoized per provider set."""
+        key = (model, endpoint, mode, locality, hub_only, providers)
+        hit = self.ranked_for_providers.get(key)
+        if hit is not None:
+            return hit
+        cands = self.all_candidates.get((model, endpoint))
+        if (
+            not cands
+            or mode not in MODES
+            or (locality is not None and locality not in LOCALITIES)
+        ):
+            return ()
+        ranked = _rank(
+            [
+                c
+                for c in cands
+                if c.provider_id in providers
+                and (locality is None or c.provider.locality == locality)
+                and (c.provider.hub_shared or not hub_only)
+            ],
+            mode,
+        )
+        self.ranked_for_providers[key] = ranked
+        return ranked
+
     def ranked_excluding(
         self,
         model: str,
@@ -830,13 +880,14 @@ class RoutingTable:
         locality: str | None,
         hub_only: bool,
         exclude: frozenset[int],
+        providers: frozenset[int] | None = None,
     ) -> tuple[Candidate, ...]:
         """:meth:`ranked_for` without the providers in *exclude* (ones that
         already failed this request). The best tier is taken from what is
         left, so a failing provider's healthier-tier peers are not needed
         for a weaker one to be tried. Not memoized: only retries use it."""
         if not exclude:
-            return self.ranked_for(model, endpoint, mode, locality, hub_only)
+            return self.ranked_for(model, endpoint, mode, locality, hub_only, providers)
         cands = self.all_candidates.get((model, endpoint))
         if not cands or mode not in MODES:
             return ()
@@ -845,11 +896,16 @@ class RoutingTable:
                 c
                 for c in cands
                 if c.provider_id not in exclude
+                and (providers is None or c.provider_id in providers)
                 and (locality is None or c.provider.locality == locality)
                 and (c.provider.hub_shared or not hub_only)
             ],
             mode,
         )
+
+    def served_by_any(self, models: Iterable[str], endpoint: str) -> bool:
+        """Whether any online provider serves one of *models* on *endpoint*."""
+        return any(self.all_candidates.get((m, endpoint)) for m in models)
 
     def backend_name(self, provider_id: int, model: str) -> str:
         return self.backend_names.get((provider_id, model), model)

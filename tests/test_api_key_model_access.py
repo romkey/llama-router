@@ -512,6 +512,8 @@ async def test_allowable_lists_groups_and_models(
                 name: [{"id": pid, "name": "p", "locality": "local"}]
                 for name in ("a", "b", "coding")
             },
+            # Every provider, for limiting a key to some of them.
+            "all_providers": [{"id": pid, "name": "p", "locality": "local"}],
         }
 
 

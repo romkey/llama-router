@@ -10,7 +10,7 @@ from fastapi.responses import (
 )
 
 from ...affinity import session_key
-from ...auth import model_access
+from ...auth import model_access, provider_access
 from ...router import (
     ENDPOINT_PROTOCOLS,
     ROUTING_MODES,
@@ -109,6 +109,7 @@ async def api_explain_routing(request: Request):
             key_id=key_id,
             locality=key.get("locality"),
             access=await model_access(db, key_id),
+            allowed_providers=await provider_access(db, key_id),
             owner_user_id=key.get("owner_user_id"),
         )
         key_info = {"id": key_id, "key_prefix": key["key_prefix"]}

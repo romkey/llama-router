@@ -175,6 +175,7 @@ _TABLES: list[tuple[str, list[str]]] = [
             "label",
             "restrict_models",
             "strict_pins",
+            "restrict_providers",
             "daily_token_limit",
             "requests_per_minute",
             "expires_at",
@@ -209,6 +210,10 @@ _TABLES: list[tuple[str, list[str]]] = [
     (
         "api_key_allowed_models",
         ["id", "api_key_id", "model_name", "group_id"],
+    ),
+    (
+        "api_key_allowed_providers",
+        ["id", "api_key_id", "provider_id"],
     ),
     (
         "app_settings",
@@ -350,6 +355,7 @@ _SEQUENCE_TABLES = [
     "api_keys",
     "api_key_model_pins",
     "api_key_allowed_models",
+    "api_key_allowed_providers",
     "dashboard_users",
     "model_aliases",
     "model_groups",
