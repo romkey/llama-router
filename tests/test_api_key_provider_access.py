@@ -116,11 +116,14 @@ async def setup(db: Database, pm: ProviderManager) -> Setup:
 async def test_goes_only_to_the_keys_providers(setup: Setup) -> None:
     rt, fast, slow = setup
     best = await rt.route("chat", CHAT, RoutingPreferences())
-    assert best is not None and best.provider.id == fast.id
+    assert best is not None
+    assert best.provider.id == fast.id
     r = await rt.route("chat", CHAT, _only(slow))
-    assert r is not None and r.provider.id == slow.id
+    assert r is not None
+    assert r.provider.id == slow.id
     r = await rt.route("chat", CHAT, _only(fast, slow))
-    assert r is not None and r.provider.id == fast.id
+    assert r is not None
+    assert r.provider.id == fast.id
 
 
 async def test_refused_rather_than_sent_to_another_provider(setup: Setup) -> None:
@@ -164,7 +167,8 @@ async def test_failover_stays_within_the_keys_providers(setup: Setup) -> None:
     r = await rt.route(
         "chat", CHAT, _only(fast, slow), exclude=frozenset({fast.require_id()})
     )
-    assert r is not None and r.provider.id == slow.id
+    assert r is not None
+    assert r.provider.id == slow.id
 
 
 async def test_offline_provider_is_refused(db: Database, setup: Setup) -> None:
@@ -174,14 +178,16 @@ async def test_offline_provider_is_refused(db: Database, setup: Setup) -> None:
     with pytest.raises(ProvidersUnavailableError):
         await rt.route("chat", CHAT, _only(slow))
     r = await rt.route("chat", CHAT, _only(fast))
-    assert r is not None and r.provider.id == fast.id
+    assert r is not None
+    assert r.provider.id == fast.id
 
 
 async def test_a_pin_outside_the_list_never_widens_it(setup: Setup) -> None:
     rt, fast, slow = setup
     pins = {"chat": fast.require_id()}
     r = await rt.route("chat", CHAT, _only(slow, pinned_providers=pins))
-    assert r is not None and r.provider.id == slow.id
+    assert r is not None
+    assert r.provider.id == slow.id
     with pytest.raises(PinUnavailableError) as err:
         await rt.route(
             "chat", CHAT, _only(slow, pinned_providers=pins, strict_pins=True)
@@ -193,7 +199,8 @@ async def test_chaos_mode_picks_only_the_keys_providers(setup: Setup) -> None:
     rt, _, slow = setup
     for _ in range(20):
         r = await rt.route("chat", CHAT, _only(slow, mode="chaos"))
-        assert r is not None and r.provider.id == slow.id
+        assert r is not None
+        assert r.provider.id == slow.id
 
 
 async def test_hub_asking_for_another_provider_is_refused(setup: Setup) -> None:
@@ -234,9 +241,7 @@ async def test_route_explorer_shows_the_limit(setup: Setup) -> None:
 # --- Storage and resolving a key ---
 
 
-async def test_list_is_stored_replaced_and_cleared(
-    db: Database, setup: Setup
-) -> None:
+async def test_list_is_stored_replaced_and_cleared(db: Database, setup: Setup) -> None:
     _, fast, slow = setup
     key_id, _ = await _key(db)
     assert await db.get_api_key_provider_access(key_id) == {
@@ -290,7 +295,8 @@ async def test_key_carries_its_providers(db: Database, setup: Setup) -> None:
     await db.set_allow_unauthenticated(False)
     key_id, plain = await _key(db)
     prefs = await routing_preferences_from_request(db, _key_request(plain))
-    assert prefs is not None and prefs.allowed_providers is None
+    assert prefs is not None
+    assert prefs.allowed_providers is None
     await db.set_api_key_provider_access(key_id, True, [slow.require_id()])
     prefs = await routing_preferences_from_request(db, _key_request(plain))
     assert prefs is not None
@@ -467,7 +473,8 @@ async def test_users_limit_their_own_keys_and_pins_follow(
     )
     assert resp.status_code == 404
     access = await db.get_api_key_provider_access(key_id)
-    assert access is not None and access["restricted"] is True
+    assert access is not None
+    assert access["restricted"] is True
 
 
 async def test_pages_have_the_provider_picker(dash_client: DashClient) -> None:
