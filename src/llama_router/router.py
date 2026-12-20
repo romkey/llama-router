@@ -703,10 +703,12 @@ class Router:
 
         # What is down is passed over like an offline provider, through the
         # whole fallback chain; only when nothing else is left is it tried.
-        rounds = (False, True) if self._pm.stats.outages.any() else (True,)
-        for last_resort, candidate_model in (
-            (last, name) for last in rounds for name in chain
-        ):
+        # (Usually nothing is down, and this path is hot: skip the checks.)
+        any_down = self._pm.stats.outages.any()
+        walk = [(True, name) for name in chain]
+        if any_down:
+            walk = [(False, name) for name in chain] + walk
+        for last_resort, candidate_model in walk:
             if candidate_model != target and not table.allows(access, candidate_model):
                 # A fallback never takes a key to a model it may not use.
                 continue
@@ -765,17 +767,19 @@ class Router:
             )
             if not ranked:
                 continue
-            up = self._not_down(
-                table,
-                ranked,
-                candidate_model,
-                path,
-                mode,
-                locality,
-                hub_only,
-                allowed,
-                exclude,
-            )
+            up = ranked
+            if any_down:
+                up = self._not_down(
+                    table,
+                    ranked,
+                    candidate_model,
+                    path,
+                    mode,
+                    locality,
+                    hub_only,
+                    allowed,
+                    exclude,
+                )
             if not up:
                 # A stall may only be a slow answer: not worth another model.
                 stalled = tuple(

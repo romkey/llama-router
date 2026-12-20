@@ -101,6 +101,26 @@ async def test_fit_stores_a_calibration_and_reports_held_out_scores(
     assert max(probs, key=probs.__getitem__) == "0"
 
 
+async def test_fit_settles_an_outage(
+    dash, db: Database, pm: ProviderManager, router: Router, httpx_mock
+):
+    await _provider(
+        db, pm, "chat", "http://chat.test:8080", _caps("/v1/chat/completions")
+    )
+    body = {"model": MODEL, "question": FRUSTRATION, "examples": _labelled()}
+    httpx_mock.add_exception(httpx.ReadTimeout("x"), url=CHAT, is_reusable=True)
+    r = await dash.post("/api/decisions/calibrations/fit", json=body)
+    assert r.status_code == 502, r.text
+    assert pm.stats.outages.any()
+
+    httpx_mock.reset()
+    callback, _seen = _biased_backend()
+    httpx_mock.add_callback(callback, url=CHAT, is_reusable=True)
+    r = await dash.post("/api/decisions/calibrations/fit", json=body)
+    assert r.status_code == 200, r.text
+    assert not pm.stats.outages.any()
+
+
 async def test_fit_accepts_any_case_choice_keys_and_bool_noul(
     dash, db: Database, pm: ProviderManager, router: Router, httpx_mock
 ):

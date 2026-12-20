@@ -285,9 +285,16 @@ async def api_fit_calibration(request: Request) -> JSONResponse:
             ),
         )
     try:
-        dists = await _distributions(
-            provider_id, result.backend_model, question, [s for s, _y in labelled]
-        )
+        with api_deps.get_pm().stats.outages.watch(
+            provider_id,
+            result.model_key,
+            "/v1/systemone",
+            local=not provider.is_cloud,
+            trial=result.trial,
+        ):
+            dists = await _distributions(
+                provider_id, result.backend_model, question, [s for s, _y in labelled]
+            )
     except d.NoLogprobsError as exc:
         raise HTTPException(
             status_code=502,
