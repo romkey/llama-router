@@ -121,6 +121,28 @@ async def test_fit_settles_an_outage(
     assert not pm.stats.outages.any()
 
 
+async def test_one_failed_call_of_a_fit_is_no_outage(
+    dash, db: Database, pm: ProviderManager, router: Router, httpx_mock
+):
+    await _provider(
+        db, pm, "chat", "http://chat.test:8080", _caps("/v1/chat/completions")
+    )
+    answer, _seen = _biased_backend()
+
+    def callback(request: httpx.Request) -> httpx.Response:
+        if b"ticket 3: the customer is angry" in request.content:
+            raise httpx.ReadTimeout("x")
+        return answer(request)
+
+    httpx_mock.add_callback(callback, url=CHAT, is_reusable=True)
+    r = await dash.post(
+        "/api/decisions/calibrations/fit",
+        json={"model": MODEL, "question": FRUSTRATION, "examples": _labelled()},
+    )
+    assert r.status_code == 502, r.text
+    assert not pm.stats.outages.any()
+
+
 async def test_fit_accepts_any_case_choice_keys_and_bool_noul(
     dash, db: Database, pm: ProviderManager, router: Router, httpx_mock
 ):
