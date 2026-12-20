@@ -7,6 +7,31 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Conversations stuck on a provider that never answers**: a hung backend
+  fails once per read timeout, too rarely for the circuit breaker to open,
+  so session affinity kept sending requests to it. A failure now takes the
+  provider, or just the failing model on it, out of routing at once for new
+  and bound sessions alike, until a background check or a live request shows
+  it works again. Requests that wait 60 seconds in silence divert new ones
+  before they time out (`LLAMA_ROUTER_STALL_SECONDS`).
+- A provider with several addresses moves off a dead one even while requests
+  are running.
+
+### Added
+
+- Recovery checks: local models that failed are asked for one token at
+  growing intervals (`LLAMA_ROUTER_RECOVERY_PROBE_ENABLED`). The `outage`
+  metric, the Route Explorer, Provider health and `/api/routing-table` show
+  what is down and why.
+
+### Changed
+
+- Failover also covers read timeouts, dropped connections and HTTP 401, 403,
+  404, 408, 500 and 504, and tries up to two other providers by default
+  (`LLAMA_ROUTER_UPSTREAM_FAILOVER_ATTEMPTS`, was 1).
+
 ## [0.35.0] - 2026-12-06
 
 ### Added

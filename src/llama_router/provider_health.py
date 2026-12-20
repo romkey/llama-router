@@ -382,6 +382,11 @@ class HealthChecks:
         provider.status = status
 
         online = status != ProviderStatus.OFFLINE
+        if online and source in ("refresh", "add", "edit"):
+            # Someone just looked at it or fixed it: start afresh.
+            self.stats.outages.forget(pid)
+        elif online:
+            self.stats.outages.reachable(pid)
         if online:
             self._logged_detail.pop(pid, None)
         elif detail:
@@ -433,7 +438,14 @@ class HealthChecks:
         ):
             return
         in_flight = self._active_requests.get(pid, 0)
-        if has_clients and in_flight > 0:
+        # Running requests keep the old client (see ClientPool), so leave a
+        # dead address at once: under steady load there is never a quiet
+        # moment, and every new request would fail until there was.
+        current = self.clients.active_urls.get(pid)
+        current_live = any(
+            a.is_live and address_url_sig(a) == current for a in addresses
+        )
+        if has_clients and in_flight > 0 and current_live:
             logger.info(
                 "Skipping client rebuild for provider %d — %d requests in flight",
                 pid,

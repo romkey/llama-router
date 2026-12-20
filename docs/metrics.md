@@ -39,6 +39,7 @@ All names start with `llama_router_`. Provider metrics carry the labels
 | `provider_request_failure_rate` | gauge | provider | Share of recent requests failing for provider-wide reasons (0..1) |
 | `provider_probe_failure_rate` | gauge | provider | Share of recent health checks the provider failed (0..1) |
 | `provider_circuit_open` | gauge | provider | 1 while the provider is skipped for failing too often |
+| `outage` | gauge | provider, `model`, `endpoint_class` | 1 while requests are routed around a provider (empty `model`) or one model on it |
 | `provider_rate_limited_seconds` | gauge | provider | Seconds left of a cooldown after HTTP 429 |
 | `provider_max_concurrent` | gauge | provider | Concurrent-request limit (only providers with one) |
 | `provider_queued_requests` | gauge | provider, `level` | Requests waiting for a slot on a provider with a limit, by queue level (1 latency, 2 balanced/chaos/no key, 3 throughput/cheapest) |

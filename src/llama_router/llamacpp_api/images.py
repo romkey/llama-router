@@ -65,8 +65,11 @@ async def images_edits(request: Request) -> Response:
             slot,
             pm.acquire_provider(provider_id, deadline=slot.deadline, level=slot.level),
         ):
-            client = get_v1_client(pm, provider_id)
-            resp = await client.images_edits(upstream)
+            with pm.stats.outages.watch(
+                provider_id, routed, "/v1/images/edits", local=not provider.is_cloud
+            ):
+                client = get_v1_client(pm, provider_id)
+                resp = await client.images_edits(upstream)
             duration = (time.monotonic() - start) * 1000
             log_request_background(
                 db,

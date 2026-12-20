@@ -431,18 +431,26 @@ async def answer_routed(
     """
     provider = result.provider
     provider_id = provider.require_id()
-    native_path = native_decision_path(provider, path)
-    if native_path is not None:
-        out = await pass_through(
-            pm, provider, native_path, {**body, "model": result.backend_model}
+    with pm.stats.outages.watch(
+        provider_id, result.model_key, path, local=not provider.is_cloud
+    ):
+        native_path = native_decision_path(provider, path)
+        if native_path is not None:
+            out = await pass_through(
+                pm, provider, native_path, {**body, "model": result.backend_model}
+            )
+            if out is not None:
+                return out, 0
+        names = model_names(
+            (
+                result.model_key,
+                result.resolved_model,
+                request.model,
+                result.backend_model,
+            ),
+            aliases,
         )
-        if out is not None:
-            return out, 0
-    names = model_names(
-        (result.model_key, result.resolved_model, request.model, result.backend_model),
-        aliases,
-    )
-    cal = await calibrations(db).for_request(names, request)
-    answered = await emulate(pm, provider_id, result.backend_model, request, cal)
+        cal = await calibrations(db).for_request(names, request)
+        answered = await emulate(pm, provider_id, result.backend_model, request, cal)
     pm.stats.record_logprobs(provider_id, ok=True)
     return {"model": result.resolved_model, **answered}, len(cal)

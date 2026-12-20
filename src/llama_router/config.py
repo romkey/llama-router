@@ -83,10 +83,17 @@ class Settings(BaseSettings):
     # queue would cost more than re-reading the conversation's prompt
     # elsewhere. False keeps a session on its provider whatever the queue.
     session_affinity_cache_aware: bool = True
-    # Other providers a request may fail over to when its provider can't be
-    # reached or is overloaded (connect error, connect or pool timeout, HTTP
-    # 429, 502 or 503) before anything was sent to the client. 0: none.
-    upstream_failover_attempts: int = 1
+    # Other providers a request may fail over to when its provider fails it (a
+    # connection error, a timeout, HTTP 401, 403, 404, 408, 429, 500, 502, 503
+    # or 504) before anything was sent to the client. 0: none.
+    upstream_failover_attempts: int = 2
+    # New requests avoid a provider's model once a request to it has waited
+    # this long in silence (or three times its usual wait, if longer), without
+    # waiting for the read timeout. 0: off.
+    stall_seconds: float = 60.0
+    # Check models that failed on local providers with one token of inference,
+    # to notice when they work again. False: let a live request try instead.
+    recovery_probe_enabled: bool = True
     # Longest a key's decision policy (tiered routing, gates) may take before
     # the request goes on without it.
     decision_policy_timeout_seconds: float = 3.0

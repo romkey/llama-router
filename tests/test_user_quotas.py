@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from llama_router.models import (
     ProviderProtocol,
     ProviderStatus,
 )
+from llama_router.outages import OutageTracker
 from llama_router.pricing import estimate_tokens
 from llama_router.provider_manager import ProviderManager
 from llama_router.provider_secrets import key_hash
@@ -297,6 +299,8 @@ async def test_requests_per_minute_key_tighter_than_user(
 
 
 class _NoStats:
+    outages = OutageTracker(time.monotonic)
+
     def model_entries(self) -> list[object]:
         return []
 

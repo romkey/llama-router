@@ -47,6 +47,7 @@ from .request_logger import (
     StreamLogger,
     ask_stream_usage,
     log_request_background,
+    long_answer_timeout,
     prime_stream,
     stream_body,
 )
@@ -135,6 +136,7 @@ async def proxy_json(
         raise HTTPException(
             status_code=404, detail=f"No available provider for model '{model}'"
         )
+    outages = pm.stats.outages
     failover = _Failover(rt, db, request, model, prefs, body, session)
 
     def client(provider_id: int) -> Any:
@@ -173,12 +175,22 @@ async def proxy_json(
                 gate = await pm.take_slot(provider_id, slot.deadline, slot.level)
 
                 async def chunks(
-                    pid: int = provider_id, gate: SlotGate | None = gate
+                    pid: int = provider_id,
+                    gate: SlotGate | None = gate,
+                    key: str = result.model_key,
+                    local: bool = not provider.is_cloud,
                 ) -> AsyncIterator[bytes]:
+                    async def sent() -> AsyncIterator[bytes]:
+                        # Inside the watch: a provider with no client is down.
+                        async for chunk in stream_call(client(pid), body):
+                            yield chunk
+
                     try:
                         async with pm.acquire_provider(pid, slot=gate, slot_taken=True):
                             async for chunk in slot.stream(
-                                stream_call(client(pid), body)
+                                outages.watch_stream(
+                                    sent(), pid, key, endpoint, local=local
+                                )
                             ):
                                 yield chunk
                     except Exception:
@@ -203,7 +215,7 @@ async def proxy_json(
                 except Exception as exc:
                     # Nothing has reached the client yet: another provider
                     # may still serve it. The failed attempt is logged.
-                    nxt = await failover.next(exc, result, held)
+                    nxt = await failover.next(exc, result, held, streamed=True)
                     if nxt is not None:
                         result = nxt
                         continue
@@ -233,7 +245,13 @@ async def proxy_json(
                     async with pm.acquire_provider(
                         provider_id, deadline=slot.deadline, level=slot.level
                     ):
-                        reply = await call(client(provider_id), body)
+                        with outages.watch(
+                            provider_id,
+                            result.model_key,
+                            endpoint,
+                            local=not provider.is_cloud,
+                        ):
+                            reply = await call(client(provider_id), body)
                 except ProviderAtCapacity:
                     # Not the provider's failure: it was never sent the request.
                     raise
@@ -321,25 +339,30 @@ def _log_failure(
     )
 
 
-# Upstream answers worth trying elsewhere: the provider is full or its
-# gateway failed. A 500, 4xx or the upstream refusing our credentials is
-# not: another provider would most likely answer the same, or the client
-# needs to see it.
-_FAILOVER_STATUSES = frozenset({429, 502, 503})
+# Upstream answers worth trying elsewhere: the provider is full, refuses the
+# router's credentials, no longer has the model, or failed at it (a crashed or
+# unloadable model is a 500). Other 4xx are about the request itself: another
+# provider would answer the same, and the client needs to see it.
+_FAILOVER_STATUSES = frozenset({401, 403, 404, 408, 429, 500, 502, 503, 504})
 
 
-def may_fail_over(exc: BaseException) -> bool:
-    """*exc* happened before the provider took the request, or the provider
-    turned it away as busy: another provider can try. Read timeouts are not
-    retried, since the provider may still be working on it."""
+def may_fail_over(
+    exc: BaseException, body: Body | None = None, *, streamed: bool = False
+) -> bool:
+    """Another provider may do better than the one that raised *exc* before
+    anything reached the client. A read timeout is retried too, unless the
+    (unstreamed) request asked for an answer so long that it would most likely
+    time out anywhere."""
+    if isinstance(exc, httpx.ReadTimeout):
+        return streamed or not long_answer_timeout(body)
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in _FAILOVER_STATUSES
     return isinstance(
         exc,
         (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-            httpx.PoolTimeout,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
             NoReachableAddressError,
         ),
     )
@@ -393,7 +416,12 @@ class _Failover:
         )
 
     async def next(
-        self, exc: BaseException, failed: RouteResult, held: Reservation | None
+        self,
+        exc: BaseException,
+        failed: RouteResult,
+        held: Reservation | None,
+        *,
+        streamed: bool = False,
     ) -> RouteResult | None:
         """Where to try next after *failed* raised *exc*, or None to give up
         and answer with *exc*."""
@@ -403,7 +431,7 @@ class _Failover:
             held.release()
         if (
             len(self._tried) > settings.upstream_failover_attempts
-            or not may_fail_over(exc)
+            or not may_fail_over(exc, self._body, streamed=streamed)
             or not self._allowed(failed)
             or (self._deadline is not None and time.monotonic() >= self._deadline)
         ):

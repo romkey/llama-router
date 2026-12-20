@@ -903,6 +903,13 @@ class RoutingTable:
             mode,
         )
 
+    def rank_where(
+        self, model: str, endpoint: str, mode: str, keep: Callable[[Candidate], bool]
+    ) -> tuple[Candidate, ...]:
+        """The best tier of the candidates *keep* accepts. Not memoized."""
+        cands = self.all_candidates.get((model, endpoint), ())
+        return _rank([c for c in cands if keep(c)], mode)
+
     def served_by_any(self, models: Iterable[str], endpoint: str) -> bool:
         """Whether any online provider serves one of *models* on *endpoint*."""
         return any(self.all_candidates.get((m, endpoint)) for m in models)

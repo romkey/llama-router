@@ -285,8 +285,13 @@ def _timeout_from_request(error_detail: str | None, request_body: Any) -> bool:
     nothing about its health, and counting it would let any client trip a
     provider's circuit breaker on purpose.
     """
-    if not (error_detail or "").startswith("ReadTimeout"):
-        return False
+    return (error_detail or "").startswith("ReadTimeout") and long_answer_timeout(
+        request_body
+    )
+
+
+def long_answer_timeout(request_body: Any) -> bool:
+    """The request asked for so long an answer that a read timeout is its own."""
     limit = _requested_max_tokens(request_body)
     if limit is None:
         return False

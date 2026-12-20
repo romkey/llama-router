@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -23,6 +24,7 @@ from llama_router.models import (
     ProviderProtocol,
     ProviderStatus,
 )
+from llama_router.outages import OutageTracker
 from llama_router.provider_manager import ProviderManager
 from llama_router.router import Router, RoutingPreferences
 
@@ -175,6 +177,8 @@ async def test_upstream_limiter_serves_levels_in_order(
 
 
 class _Stats:
+    outages = OutageTracker(time.monotonic)
+
     def model_entries(self) -> list[object]:
         return []
 

@@ -445,10 +445,12 @@ def provider_health_rows(pm) -> list[dict[str, Any]]:
     if inputs is None:
         return []
     out = []
+    outages = pm.stats.outages.active()
     for p in inputs.providers:
         if p.id is None:
             continue
         health = pm.stats.provider_health(p.id)
+        down = [o for o in outages if o["provider_id"] == p.id]
         addrs = []
         for a in inputs.addresses.get(p.id, []):
             tally = pm.stats.tally(p.id, a.id) if a.id is not None else None
@@ -465,6 +467,7 @@ def provider_health_rows(pm) -> list[dict[str, Any]]:
                 "provider": p.name,
                 "status": p.status.value,
                 "health": health.to_dict(),
+                "outages": down,
                 "addresses": addrs,
             }
         )

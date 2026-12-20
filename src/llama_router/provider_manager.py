@@ -53,6 +53,7 @@ from .provider_secrets import (
     normalize_header,
     reencrypt_legacy,
 )
+from .recovery import RecoveryProber
 from .routing_stats import ProviderStats
 from .upstream_url import guess_locality, split_api_base
 from .worker_link.hub import WorkerHub
@@ -122,6 +123,7 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         self._last_activity: dict[int, float] = {}
         self._activity_listeners: list[Callable[[int], None]] = []
         self._health_task: asyncio.Task[None] | None = None
+        self.recovery = RecoveryProber(self)
         # When request log retention last ran (monotonic); None: not yet.
         self._last_log_purge: float | None = None
         # Why a provider with a reachable address is still not usable, shown in
@@ -278,8 +280,10 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         # instead of whatever the database held from the last run.
         await self._check_many(http_providers, rediscover=True, source="startup")
         self._health_task = asyncio.create_task(self._health_check_loop())
+        self.recovery.start()
 
     async def stop(self) -> None:
+        await self.recovery.stop()
         if self._health_task:
             self._health_task.cancel()
             with suppress(asyncio.CancelledError):

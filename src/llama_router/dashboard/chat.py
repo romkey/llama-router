@@ -581,11 +581,17 @@ async def send(request: Request) -> JSONResponse:
     start = time.monotonic()
     try:
         async with pm.acquire_provider(pid):
-            client = get_v1_client(pm, pid)
-            if turn.mode == "image":
-                resp = await client.images_generations(turn.upstream)
-            else:
-                resp = await client.chat_completions(turn.upstream)
+            with pm.stats.outages.watch(
+                pid,
+                turn.answered_by,
+                turn.log["endpoint"],
+                local=not turn.provider.is_cloud,
+            ):
+                client = get_v1_client(pm, pid)
+                if turn.mode == "image":
+                    resp = await client.images_generations(turn.upstream)
+                else:
+                    resp = await client.chat_completions(turn.upstream)
     except Exception as exc:
         duration = (time.monotonic() - start) * 1000
         detail = _error_detail(exc)
@@ -690,8 +696,12 @@ async def _relay(request: Request, turn: Turn) -> AsyncIterator[bytes]:
     try:
         async with pm.acquire_provider(pid):
             client = get_v1_client(pm, pid)
-            async for chunk in client.chat_completions_stream(
-                {**turn.upstream, "stream": True}
+            async for chunk in pm.stats.outages.watch_stream(
+                client.chat_completions_stream({**turn.upstream, "stream": True}),
+                pid,
+                turn.answered_by,
+                turn.log["endpoint"],
+                local=not turn.provider.is_cloud,
             ):
                 if await request.is_disconnected():
                     stopped = True

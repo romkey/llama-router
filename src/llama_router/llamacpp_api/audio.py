@@ -90,8 +90,14 @@ async def audio_transcriptions(request: Request) -> Response:
             slot,
             pm.acquire_provider(provider_id, deadline=slot.deadline, level=slot.level),
         ):
-            client = get_v1_client(pm, provider_id)
-            resp = await client.audio_transcriptions(upstream)
+            with pm.stats.outages.watch(
+                provider_id,
+                routed,
+                "/v1/audio/transcriptions",
+                local=not provider.is_cloud,
+            ):
+                client = get_v1_client(pm, provider_id)
+                resp = await client.audio_transcriptions(upstream)
             duration = (time.monotonic() - start) * 1000
             log_request_background(
                 db,

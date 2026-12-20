@@ -230,6 +230,12 @@ def collect(
         "gauge",
         "Seconds left of the cooldown after the provider answered HTTP 429.",
     )
+    outage = Family(
+        "outage",
+        "gauge",
+        "1 while requests are routed around a provider (empty model) or one "
+        "model on it after it failed.",
+    )
     addr_up = Family(
         "address_up", "gauge", "1 when the address answered its last health check."
     )
@@ -268,6 +274,9 @@ def collect(
         "Requests sent to the worker since start-up, across reconnects.",
     )
 
+    outages: dict[int, list[dict[str, Any]]] = {}
+    for o in stats.outages.active():
+        outages.setdefault(o["provider_id"], []).append(o)
     by_id: dict[int, ProviderInfo] = {}
     for info in infos:
         p = info.provider
@@ -284,6 +293,13 @@ def collect(
         probe_failure.add(h.probe_failure_rate, **labels)
         circuit.add(h.circuit_open, **labels)
         busy.add(stats.busy_for(p.id), **labels)
+        for o in outages.get(p.id, ()):
+            outage.add(
+                1,
+                **labels,
+                model=o["model"] or "",
+                endpoint_class=o["endpoint_class"] or "",
+            )
         for a in info.addresses:
             alabels = {**labels, "url": a.url}
             addr_up.add(a.is_live, **alabels)
@@ -363,6 +379,7 @@ def collect(
         failure,
         probe_failure,
         circuit,
+        outage,
         busy,
         addr_up,
         addr_rtt,
