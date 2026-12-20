@@ -41,6 +41,7 @@ from .limits import (
 )
 from .llamacpp_api import deps as v1_deps
 from .models import Provider
+from .outages import Trial
 from .provider_manager import ProviderManager
 from .request_body import json_object
 from .request_logger import (
@@ -179,6 +180,7 @@ async def proxy_json(
                     gate: SlotGate | None = gate,
                     key: str = result.model_key,
                     local: bool = not provider.is_cloud,
+                    trial: Trial | None = result.trial,
                 ) -> AsyncIterator[bytes]:
                     async def sent() -> AsyncIterator[bytes]:
                         # Inside the watch: a provider with no client is down.
@@ -189,7 +191,7 @@ async def proxy_json(
                         async with pm.acquire_provider(pid, slot=gate, slot_taken=True):
                             async for chunk in slot.stream(
                                 outages.watch_stream(
-                                    sent(), pid, key, endpoint, local=local
+                                    sent(), pid, key, endpoint, local=local, trial=trial
                                 )
                             ):
                                 yield chunk
@@ -250,6 +252,7 @@ async def proxy_json(
                             result.model_key,
                             endpoint,
                             local=not provider.is_cloud,
+                            trial=result.trial,
                             long_answer=long_answer_timeout(body),
                         ):
                             reply = await call(client(provider_id), body)

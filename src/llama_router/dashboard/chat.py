@@ -30,6 +30,7 @@ from ..config import settings
 from ..database import Database
 from ..httpx_errors import describe_httpx_error
 from ..models import Provider, ProviderStatus
+from ..outages import Trial
 from ..quotas import (
     UserLimits,
     check_rate,
@@ -216,6 +217,8 @@ class Target:
     served: str
     # The user chose the provider; otherwise the router did.
     chosen: bool
+    # The router's claim to try a provider that was down.
+    trial: Trial | None = None
 
 
 def _not_found(model: str, provider: Provider | None) -> HTTPException:
@@ -238,7 +241,9 @@ async def _target(
         result = await rt.route(model, path, prefs) if rt is not None else None
         if result is None:
             raise _not_found(model, None)
-        return Target(result.provider, result.backend_model, result.model_key, False)
+        return Target(
+            result.provider, result.backend_model, result.model_key, False, result.trial
+        )
     try:
         pid = int(raw)
     except (TypeError, ValueError) as exc:
@@ -360,6 +365,7 @@ class Turn:
     upstream: dict[str, Any]
     log: dict[str, Any]
     admin: bool
+    trial: Trial | None = None
 
 
 async def _start_turn(request: Request, body: dict[str, Any]) -> Turn:
@@ -459,6 +465,7 @@ async def _start_turn(request: Request, body: dict[str, Any]) -> Turn:
         upstream,
         log,
         _is_admin(request),
+        target.trial,
     )
 
 
@@ -589,6 +596,7 @@ async def send(request: Request) -> JSONResponse:
                 turn.model_key,
                 turn.log["endpoint"],
                 local=not turn.provider.is_cloud,
+                trial=turn.trial,
             ):
                 client = get_v1_client(pm, pid)
                 if turn.mode == "image":
@@ -705,6 +713,7 @@ async def _relay(request: Request, turn: Turn) -> AsyncIterator[bytes]:
                 turn.model_key,
                 turn.log["endpoint"],
                 local=not turn.provider.is_cloud,
+                trial=turn.trial,
             ):
                 if await request.is_disconnected():
                     stopped = True

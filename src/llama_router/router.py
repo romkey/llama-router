@@ -38,7 +38,7 @@ from .endpoints import (  # noqa: F401  (re-exported)
     resolve_endpoint,
 )
 from .models import ENDPOINT_SUPPORTED, Provider, ProviderStatus
-from .outages import Outage
+from .outages import Outage, Trial
 from .pricing import Price
 from .provider_manager import ProviderManager
 
@@ -85,6 +85,7 @@ class RouteResult:
         "model_key",
         "provider",
         "resolved_model",
+        "trial",
     )
 
     def __init__(
@@ -108,6 +109,9 @@ class RouteResult:
         # When a bound session's provider was weighed against a less busy
         # one: the costs compared and whether the session moved.
         self.affinity: AffinityWeighing | None = None
+        # The claim to try a provider that was down, when this request is the
+        # one that does; it goes with the result (see outages.Trial).
+        self.trial: Trial | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,7 +598,7 @@ class Router:
             exclude=exclude,
         )
         if result is not None:
-            self._pm.stats.outages.claim_trial(
+            result.trial = self._pm.stats.outages.claim_trial(
                 result.provider.require_id(), result.model_key, endpoint_class(endpoint)
             )
         return result

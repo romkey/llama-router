@@ -13,8 +13,8 @@ from llama_router.config import settings
 from llama_router.database import Database
 from llama_router.models import ProviderModel, ProviderProtocol, ProviderStatus
 from llama_router.outages import (
-    CLAIM_S,
     FIRST_RETRY_S,
+    TRIAL_S,
     Failure,
     OutageTracker,
     classify,
@@ -230,13 +230,14 @@ def test_one_trial_at_a_time_with_growing_waits(clock: Clock) -> None:
     assert out.blocking(*key)
     clock.t += FIRST_RETRY_S
     assert out.blocking(*key) is None
-    out.begin_trial(*key)
+    trial = out.claim_trial(*key)
+    assert trial is not None
     assert out.blocking(*key)  # others wait for the trial's outcome
-    out.failed(*key, HANG, local=False)
+    out.failed(*key, HANG, local=False, trial=trial)
     clock.t += FIRST_RETRY_S
     assert out.blocking(*key)  # twice the wait now
     clock.t += FIRST_RETRY_S
-    out.begin_trial(*key)
+    trial = out.claim_trial(*key)
     out.succeeded(*key)
     assert out.blocking(*key) is None
     assert not out.any()
@@ -424,37 +425,82 @@ async def test_an_empty_stream_ends_the_outage(clock: Clock) -> None:
     assert not out.any()
 
 
+async def _recovering(
+    db: Database, pm: ProviderManager, clock: Clock
+) -> tuple[int, tuple[int, str, str]]:
+    a = await _provider(db, "a")
+    key = (a, "m", "generate")
+    pm.stats.outages.failed(*key, HANG, local=False)
+    clock.t += FIRST_RETRY_S
+    return a, key
+
+
 async def test_a_burst_sends_one_trial(
     db: Database, pm: ProviderManager, rt: Router, clock: Clock
 ) -> None:
-    a = await _provider(db, "a")
-    out = pm.stats.outages
-    key = (a, "m", "generate")
-    out.failed(*key, HANG, local=False)
-    clock.t += FIRST_RETRY_S
+    a, key = await _recovering(db, pm, clock)
     b = await _provider(db, "b")
+    out = pm.stats.outages
     only_a = RoutingPreferences(allowed_providers=frozenset({a}))
-    assert (await _routed(rt, prefs=only_a))[0] == a
-    # Routed, not yet sent: the rest of the burst already goes elsewhere.
+    first = await rt.route("m", CHAT, only_a)
+    assert first is not None
+    assert first.trial is not None
+    # The rest of the burst goes elsewhere, however long the first queues.
+    clock.t += 60
     assert [(await _routed(rt))[0] for _ in range(3)] == [b, b, b]
-    # Sent: held for as long as a trial may take.
-    with out.watch(a, "m", CHAT, local=False):
-        clock.t += CLAIM_S
+    with out.watch(a, "m", CHAT, local=False, trial=first.trial):
+        clock.t += TRIAL_S - 1
         assert out.blocking(*key) is not None
     assert out.blocking(*key) is None
 
 
-async def test_a_trial_that_is_never_sent_is_soon_given_up(
+async def test_a_dropped_request_gives_up_its_trial(
     db: Database, pm: ProviderManager, rt: Router, clock: Clock
 ) -> None:
-    a = await _provider(db, "a")
+    _, key = await _recovering(db, pm, clock)
     out = pm.stats.outages
-    out.failed(a, "m", "generate", HANG, local=False)
-    clock.t += FIRST_RETRY_S
-    await _routed(rt)
-    assert out.blocking(a, "m", "generate") is not None
-    clock.t += CLAIM_S
-    assert out.blocking(a, "m", "generate") is None
+    result = await rt.route("m", CHAT)
+    assert result is not None
+    assert out.blocking(*key) is not None
+    del result  # refused, or sent elsewhere
+    assert out.blocking(*key) is None
+
+
+async def test_only_the_trial_settles_the_trial(
+    db: Database, pm: ProviderManager, rt: Router, clock: Clock
+) -> None:
+    a, key = await _recovering(db, pm, clock)
+    out = pm.stats.outages
+    result = await rt.route("m", CHAT)
+    assert result is not None
+    assert result.trial is not None
+    # A strict pin or a chosen provider is sent here without a claim.
+    with pytest.raises(httpx.ReadTimeout), out.watch(a, "m", CHAT, local=False):
+        raise httpx.ReadTimeout("x")
+    assert out.active()[0]["failures"] == 1
+    assert result.trial.holds(clock.t)
+    with (
+        pytest.raises(httpx.ReadTimeout),
+        out.watch(a, "m", CHAT, local=False, trial=result.trial),
+    ):
+        raise httpx.ReadTimeout("x")
+    assert out.active()[0]["failures"] == 2
+    assert out.blocking(*key) is not None
+
+
+async def test_an_inconclusive_trial_lets_the_next_one_try(
+    db: Database, pm: ProviderManager, rt: Router, clock: Clock
+) -> None:
+    a, key = await _recovering(db, pm, clock)
+    out = pm.stats.outages
+    result = await rt.route("m", CHAT)
+    assert result is not None
+    with (
+        pytest.raises(httpx.PoolTimeout),
+        out.watch(a, "m", CHAT, local=False, trial=result.trial),
+    ):
+        raise httpx.PoolTimeout("x")
+    assert out.blocking(*key) is None
 
 
 async def test_clients_giving_up_twice_mark_the_model(clock: Clock) -> None:

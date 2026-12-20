@@ -432,7 +432,11 @@ async def answer_routed(
     provider = result.provider
     provider_id = provider.require_id()
     with pm.stats.outages.watch(
-        provider_id, result.model_key, path, local=not provider.is_cloud
+        provider_id,
+        result.model_key,
+        path,
+        local=not provider.is_cloud,
+        trial=result.trial,
     ):
         native_path = native_decision_path(provider, path)
         if native_path is not None:

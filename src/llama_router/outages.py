@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -47,9 +48,8 @@ MAX_RETRY_S = 300.0
 REMEMBER_S = 900.0
 # One trial request may run this long before another is let through.
 TRIAL_S = 60.0
-# A routed request has this long to be sent before another may be the trial: it
-# can still be refused, or sent elsewhere, in between.
-CLAIM_S = 5.0
+# Longest a routed request may wait in line before another may be the trial.
+CLAIM_S = 180.0
 # A target the prober should have checked by now, but hasn't: allow a trial.
 PROBE_GRACE_S = 180.0
 # HTTP 500s in a row before a model counts as down: one may be the request's
@@ -106,6 +106,30 @@ def classify(exc: BaseException) -> Failure | None:
     return None
 
 
+class Trial:
+    """One request's claim to be the one that tries a target again.
+
+    Owned by the routed request and only weakly known to the outage, so a
+    request that is refused or sent elsewhere gives it up by going away.
+    """
+
+    __slots__ = ("__weakref__", "_until")
+
+    def __init__(self, until: float) -> None:
+        self._until = until
+
+    def holds(self, now: float) -> bool:
+        return now < self._until
+
+    def sent(self, now: float) -> None:
+        """The request leaves the queue: time its answer from here."""
+        if self.holds(now):
+            self._until = now + TRIAL_S
+
+    def release(self) -> None:
+        self._until = 0.0
+
+
 @dataclass(slots=True)
 class Outage:
     provider_id: int
@@ -118,10 +142,8 @@ class Outage:
     active: bool = False
     hang: bool = False
     unreachable: bool = False
-    # A live request is out trying it.
-    trial: bool = False
-    # That request was routed here but not sent yet.
-    claimed: bool = False
+    # The live request trying it, while there is one.
+    trial: weakref.ref[Trial] | None = None
     # A stall seen while a request still waits: its next byte ends it.
     stalled: bool = False
     # The prober checks it; live requests stay away until it has.
@@ -139,6 +161,7 @@ class Wait:
     # None while nothing is awaited from the upstream.
     silent_since: float | None
     usual_s: float = 0.0
+    trial: Trial | None = None
     stalled: bool = False
 
 
@@ -179,6 +202,9 @@ class OutageTracker:
     def _blocks(o: Outage, now: float) -> bool:
         if not o.active:
             return False
+        trial = o.trial() if o.trial is not None else None
+        if trial is not None and trial.holds(now):
+            return True
         return now < o.retry_at + (PROBE_GRACE_S if o.probed else 0.0)
 
     def any(self) -> bool:
@@ -189,32 +215,24 @@ class OutageTracker:
         entries = self._entries.get(provider_id, {})
         return max((o.last_failure for o in entries.values()), default=0.0)
 
-    def claim_trial(self, provider_id: int, model: str, cls: str) -> None:
-        """A request was routed here. If the target was down until now, it is
-        the trial: hold others back briefly, until it is sent."""
-        now = self._clock()
-        for o in self._active(provider_id, model, cls):
-            if not self._blocks(o, now):
-                o.probed = False
-                o.trial = o.claimed = True
-                o.retry_at = now + CLAIM_S
-
-    def begin_trial(self, provider_id: int, model: str, cls: str) -> None:
-        """A request is being sent here: if it is the trial, hold others back
-        until it tells how it went."""
-        now = self._clock()
-        for o in self._active(provider_id, model, cls):
-            if o.claimed or not self._blocks(o, now):
-                o.probed = o.claimed = False
-                o.trial = True
-                o.retry_at = now + TRIAL_S
-
-    def _active(self, provider_id: int, model: str, cls: str) -> list[Outage]:
+    def claim_trial(self, provider_id: int, model: str, cls: str) -> Trial | None:
+        """A request was routed here. If the target was down until now, the
+        request is its trial: the claim returned holds others back for as
+        long as the request keeps it."""
         entries = self._entries.get(provider_id)
         if not entries:
-            return []
+            return None
+        now = self._clock()
         found = (entries.get(None), entries.get((model, cls)))
-        return [o for o in found if o is not None and o.active]
+        lapsed = [
+            o for o in found if o is not None and o.active and not self._blocks(o, now)
+        ]
+        if not lapsed:
+            return None
+        trial = Trial(now + CLAIM_S)
+        for o in lapsed:
+            o.trial = weakref.ref(trial)
+        return trial
 
     # --- Outcomes ---
 
@@ -227,9 +245,11 @@ class OutageTracker:
         *,
         local: bool,
         stalled: bool = False,
+        trial: Trial | None = None,
     ) -> None:
         """An upstream call failed. *local* providers may be checked with a
-        token of inference; *stalled* says the call is still waiting."""
+        token of inference; *stalled* says the call is still waiting.
+        *trial* is the call's claim, if it had one: its failure is news."""
         target: Target = None if failure.scope == "provider" else (model, cls)
         now = self._clock()
         entries = self._entries.setdefault(provider_id, {})
@@ -238,7 +258,9 @@ class OutageTracker:
             o = entries[target] = Outage(
                 provider_id, target, failure.reason, since=now, retry_at=now
             )
-        already_blocking = self._blocks(o, now) and not o.trial
+        already_blocking = self._blocks(o, now) and not (
+            trial is not None and o.trial is not None and o.trial() is trial
+        )
         o.last_failure = now
         o.reason = failure.reason
         o.stalled = stalled and (o.stalled or not already_blocking)
@@ -256,7 +278,7 @@ class OutageTracker:
             o.since = now
             logger.warning("Routing around %s: %s", self._describe(o), failure.reason)
         o.active = True
-        o.trial = o.claimed = False
+        o.trial = None
         o.hang = failure.hang
         o.unreachable = failure.unreachable
         o.probed = self.prober_running and (
@@ -320,12 +342,19 @@ class OutageTracker:
                 *wait.target,
                 Failure("model", "no answer before the client left", suspect=True),
                 local=wait.local,
+                trial=wait.trial,
             )
 
     def _raised(self, wait: Wait, exc: BaseException) -> None:
         failure = classify(exc)
         if failure is not None:
-            self.failed(wait.provider_id, *wait.target, failure, local=wait.local)
+            self.failed(
+                wait.provider_id,
+                *wait.target,
+                failure,
+                local=wait.local,
+                trial=wait.trial,
+            )
 
     @contextmanager
     def watch(
@@ -335,17 +364,20 @@ class OutageTracker:
         path: str,
         *,
         local: bool,
+        trial: Trial | None = None,
         long_answer: bool = False,
     ) -> Iterator[None]:
         """Learn from one unstreamed upstream call made in the block.
 
         Its silence says nothing, since the answer comes all at once: only
         how it ends counts, and not when the request deadline cancels it.
+        *trial* is the claim the request was routed with.
         *long_answer* says it asked for so much that a read timeout may be
         its own doing, so one counts only when it repeats.
         """
         cls = endpoint_class(path)
-        self.begin_trial(provider_id, model, cls)
+        if trial is not None:
+            trial.sent(self._clock())
         try:
             yield
         except Exception as exc:
@@ -353,9 +385,13 @@ class OutageTracker:
             if failure is not None:
                 if long_answer and isinstance(exc, httpx.ReadTimeout):
                     failure = replace(failure, suspect=True)
-                self.failed(provider_id, model, cls, failure, local=local)
+                self.failed(provider_id, model, cls, failure, local=local, trial=trial)
             raise
-        self.succeeded(provider_id, model, cls)
+        else:
+            self.succeeded(provider_id, model, cls)
+        finally:
+            if trial is not None:
+                trial.release()
 
     async def watch_stream(
         self,
@@ -365,16 +401,19 @@ class OutageTracker:
         path: str,
         *,
         local: bool,
+        trial: Trial | None = None,
     ) -> AsyncIterator[bytes]:
         """*chunks*, learning from how they come (or don't)."""
         cls = endpoint_class(path)
-        self.begin_trial(provider_id, model, cls)
+        if trial is not None:
+            trial.sent(self._clock())
         wait = Wait(
             provider_id,
             (model, cls),
             local,
             self._clock(),
             self.usual_wait_s(provider_id, model, cls),
+            trial,
         )
         self._waits.add(wait)
         first = True
@@ -397,6 +436,8 @@ class OutageTracker:
             raise
         finally:
             self._waits.discard(wait)
+            if trial is not None:
+                trial.release()
             aclose = getattr(chunks, "aclose", None)
             if aclose is not None:
                 await aclose()
@@ -423,6 +464,7 @@ class OutageTracker:
                 Failure("model", f"no answer for {now - since:.0f}s", hang=True),
                 local=wait.local,
                 stalled=True,
+                trial=wait.trial,
             )
 
     # --- Recovery and reporting ---

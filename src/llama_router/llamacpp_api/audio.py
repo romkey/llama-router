@@ -95,6 +95,7 @@ async def audio_transcriptions(request: Request) -> Response:
                 routed,
                 "/v1/audio/transcriptions",
                 local=not provider.is_cloud,
+                trial=result.trial,
             ):
                 client = get_v1_client(pm, provider_id)
                 resp = await client.audio_transcriptions(upstream)
