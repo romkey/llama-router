@@ -7,6 +7,8 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-20
+
 ### Fixed
 
 - **Conversations stuck on a provider that never answers**: a hung backend
