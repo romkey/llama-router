@@ -12,7 +12,13 @@ from pytest_httpx import HTTPXMock
 from llama_router.config import settings
 from llama_router.database import Database
 from llama_router.models import ProviderModel, ProviderProtocol, ProviderStatus
-from llama_router.outages import FIRST_RETRY_S, Failure, OutageTracker, classify
+from llama_router.outages import (
+    CLAIM_S,
+    FIRST_RETRY_S,
+    Failure,
+    OutageTracker,
+    classify,
+)
 from llama_router.provider_manager import ProviderManager
 from llama_router.recovery import RecoveryProber
 from llama_router.router import PinUnavailableError, Router, RoutingPreferences
@@ -418,17 +424,37 @@ async def test_an_empty_stream_ends_the_outage(clock: Clock) -> None:
     assert not out.any()
 
 
-async def test_routing_alone_does_not_start_a_trial(
+async def test_a_burst_sends_one_trial(
+    db: Database, pm: ProviderManager, rt: Router, clock: Clock
+) -> None:
+    a = await _provider(db, "a")
+    out = pm.stats.outages
+    key = (a, "m", "generate")
+    out.failed(*key, HANG, local=False)
+    clock.t += FIRST_RETRY_S
+    b = await _provider(db, "b")
+    only_a = RoutingPreferences(allowed_providers=frozenset({a}))
+    assert (await _routed(rt, prefs=only_a))[0] == a
+    # Routed, not yet sent: the rest of the burst already goes elsewhere.
+    assert [(await _routed(rt))[0] for _ in range(3)] == [b, b, b]
+    # Sent: held for as long as a trial may take.
+    with out.watch(a, "m", CHAT, local=False):
+        clock.t += CLAIM_S
+        assert out.blocking(*key) is not None
+    assert out.blocking(*key) is None
+
+
+async def test_a_trial_that_is_never_sent_is_soon_given_up(
     db: Database, pm: ProviderManager, rt: Router, clock: Clock
 ) -> None:
     a = await _provider(db, "a")
     out = pm.stats.outages
     out.failed(a, "m", "generate", HANG, local=False)
     clock.t += FIRST_RETRY_S
-    await _routed(rt)  # could still be refused before it is sent
+    await _routed(rt)
+    assert out.blocking(a, "m", "generate") is not None
+    clock.t += CLAIM_S
     assert out.blocking(a, "m", "generate") is None
-    with out.watch(a, "m", CHAT, local=False):
-        assert out.blocking(a, "m", "generate") is not None
 
 
 async def test_clients_giving_up_twice_mark_the_model(clock: Clock) -> None:

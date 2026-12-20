@@ -47,6 +47,9 @@ MAX_RETRY_S = 300.0
 REMEMBER_S = 900.0
 # One trial request may run this long before another is let through.
 TRIAL_S = 60.0
+# A routed request has this long to be sent before another may be the trial: it
+# can still be refused, or sent elsewhere, in between.
+CLAIM_S = 5.0
 # A target the prober should have checked by now, but hasn't: allow a trial.
 PROBE_GRACE_S = 180.0
 # HTTP 500s in a row before a model counts as down: one may be the request's
@@ -117,6 +120,8 @@ class Outage:
     unreachable: bool = False
     # A live request is out trying it.
     trial: bool = False
+    # That request was routed here but not sent yet.
+    claimed: bool = False
     # A stall seen while a request still waits: its next byte ends it.
     stalled: bool = False
     # The prober checks it; live requests stay away until it has.
@@ -184,19 +189,32 @@ class OutageTracker:
         entries = self._entries.get(provider_id, {})
         return max((o.last_failure for o in entries.values()), default=0.0)
 
-    def begin_trial(self, provider_id: int, model: str, cls: str) -> None:
-        """A request is being sent here: if the target was down until now, hold
-        others back until this one tells how it went."""
-        entries = self._entries.get(provider_id)
-        if not entries:
-            return
+    def claim_trial(self, provider_id: int, model: str, cls: str) -> None:
+        """A request was routed here. If the target was down until now, it is
+        the trial: hold others back briefly, until it is sent."""
         now = self._clock()
-        for target in (None, (model, cls)):
-            o = entries.get(target)
-            if o is not None and o.active and not self._blocks(o, now):
+        for o in self._active(provider_id, model, cls):
+            if not self._blocks(o, now):
                 o.probed = False
+                o.trial = o.claimed = True
+                o.retry_at = now + CLAIM_S
+
+    def begin_trial(self, provider_id: int, model: str, cls: str) -> None:
+        """A request is being sent here: if it is the trial, hold others back
+        until it tells how it went."""
+        now = self._clock()
+        for o in self._active(provider_id, model, cls):
+            if o.claimed or not self._blocks(o, now):
+                o.probed = o.claimed = False
                 o.trial = True
                 o.retry_at = now + TRIAL_S
+
+    def _active(self, provider_id: int, model: str, cls: str) -> list[Outage]:
+        entries = self._entries.get(provider_id)
+        if not entries:
+            return []
+        found = (entries.get(None), entries.get((model, cls)))
+        return [o for o in found if o is not None and o.active]
 
     # --- Outcomes ---
 
@@ -238,7 +256,7 @@ class OutageTracker:
             o.since = now
             logger.warning("Routing around %s: %s", self._describe(o), failure.reason)
         o.active = True
-        o.trial = False
+        o.trial = o.claimed = False
         o.hang = failure.hang
         o.unreachable = failure.unreachable
         o.probed = self.prober_running and (
