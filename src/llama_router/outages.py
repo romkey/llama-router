@@ -27,7 +27,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import httpx
@@ -126,7 +126,7 @@ class Outage:
 
 @dataclass(slots=True, eq=False)
 class Wait:
-    """One upstream call in flight, and since when it has been silent."""
+    """One streamed upstream call in flight, and since when it has been silent."""
 
     provider_id: int
     target: tuple[str, str]
@@ -148,9 +148,9 @@ class OutageTracker:
         # run a token of inference to check a model.
         self.prober_running = False
         self.check_models = False
-        # Usual time to answer, (provider, model, class, streamed) -> seconds.
-        self.usual_wait_s: Callable[[int, str, str, bool], float] = (
-            lambda pid, model, cls, streamed: 0.0
+        # Usual seconds to a first byte, by provider, model and class.
+        self.usual_wait_s: Callable[[int, str, str], float] = lambda pid, model, cls: (
+            0.0
         )
 
     # --- Routing ---
@@ -185,7 +185,7 @@ class OutageTracker:
         return max((o.last_failure for o in entries.values()), default=0.0)
 
     def begin_trial(self, provider_id: int, model: str, cls: str) -> None:
-        """A request was routed here: if the target was down until now, hold
+        """A request is being sent here: if the target was down until now, hold
         others back until this one tells how it went."""
         entries = self._entries.get(provider_id)
         if not entries:
@@ -293,20 +293,6 @@ class OutageTracker:
 
     # --- Calls in flight ---
 
-    def _begin(
-        self, provider_id: int, model: str, path: str, local: bool, streamed: bool
-    ) -> Wait:
-        cls = endpoint_class(path)
-        wait = Wait(
-            provider_id,
-            (model, cls),
-            local,
-            self._clock(),
-            self.usual_wait_s(provider_id, model, cls, streamed),
-        )
-        self._waits.add(wait)
-        return wait
-
     def _abandoned(self, wait: Wait) -> None:
         """The client left (or the deadline passed) while nothing came."""
         since = wait.silent_since
@@ -325,22 +311,33 @@ class OutageTracker:
 
     @contextmanager
     def watch(
-        self, provider_id: int, model: str, path: str, *, local: bool
+        self,
+        provider_id: int,
+        model: str,
+        path: str,
+        *,
+        local: bool,
+        long_answer: bool = False,
     ) -> Iterator[None]:
-        """Learn from one unstreamed upstream call made in the block."""
-        wait = self._begin(provider_id, model, path, local, False)
+        """Learn from one unstreamed upstream call made in the block.
+
+        Its silence says nothing, since the answer comes all at once: only
+        how it ends counts, and not when the request deadline cancels it.
+        *long_answer* says it asked for so much that a read timeout may be
+        its own doing, so one counts only when it repeats.
+        """
+        cls = endpoint_class(path)
+        self.begin_trial(provider_id, model, cls)
         try:
             yield
-        except asyncio.CancelledError:
-            self._abandoned(wait)
-            raise
         except Exception as exc:
-            self._raised(wait, exc)
+            failure = classify(exc)
+            if failure is not None:
+                if long_answer and isinstance(exc, httpx.ReadTimeout):
+                    failure = replace(failure, suspect=True)
+                self.failed(provider_id, model, cls, failure, local=local)
             raise
-        else:
-            self.succeeded(provider_id, *wait.target)
-        finally:
-            self._waits.discard(wait)
+        self.succeeded(provider_id, model, cls)
 
     async def watch_stream(
         self,
@@ -352,7 +349,16 @@ class OutageTracker:
         local: bool,
     ) -> AsyncIterator[bytes]:
         """*chunks*, learning from how they come (or don't)."""
-        wait = self._begin(provider_id, model, path, local, True)
+        cls = endpoint_class(path)
+        self.begin_trial(provider_id, model, cls)
+        wait = Wait(
+            provider_id,
+            (model, cls),
+            local,
+            self._clock(),
+            self.usual_wait_s(provider_id, model, cls),
+        )
+        self._waits.add(wait)
         first = True
         try:
             async for chunk in chunks:
@@ -363,6 +369,8 @@ class OutageTracker:
                     first = wait.stalled = False
                 yield chunk
                 wait.silent_since = self._clock()
+            if first:
+                self.succeeded(provider_id, *wait.target)  # an empty answer
         except asyncio.CancelledError:
             self._abandoned(wait)
             raise

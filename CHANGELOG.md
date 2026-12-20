@@ -14,7 +14,7 @@ described in their git tags and GitHub Releases.
   so session affinity kept sending requests to it. A failure now takes the
   provider, or just the failing model on it, out of routing at once for new
   and bound sessions alike, until a background check or a live request shows
-  it works again. Requests that wait 60 seconds in silence divert new ones
+  it works again. Streams that stay silent for 60 seconds divert new requests
   before they time out (`LLAMA_ROUTER_STALL_SECONDS`).
 - A provider with several addresses moves off a dead one even while requests
   are running.

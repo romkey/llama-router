@@ -261,14 +261,9 @@ class ProviderStats:
         self.outages = OutageTracker(clock)
         self.outages.usual_wait_s = self._usual_wait_s
 
-    def _usual_wait_s(
-        self, provider_id: int, model: str, cls: str, streamed: bool
-    ) -> float:
+    def _usual_wait_s(self, provider_id: int, model: str, cls: str) -> float:
         s = self._models.get((provider_id, model, cls))
-        if s is None:
-            return 0.0
-        ms = (s.ttft_ms if streamed else s.duration_ms).value
-        return (ms or 0.0) / 1000
+        return (s.ttft_ms.value or 0.0) / 1000 if s is not None else 0.0
 
     def now(self) -> float:
         return self._clock()

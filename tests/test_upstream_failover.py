@@ -247,11 +247,10 @@ async def test_timeout_of_a_very_long_answer_is_not_retried(
     assert up.called == [first]
     # Streamed, it should have started: that is the provider's fault.
     up.called.clear()
-    up.failures[second], up.stream_chunks[second] = _read_timeout, []
-    del up.failures[first]
+    up.stream_chunks[first] = []
     resp = await _post(v1, key, {**BODY, "max_tokens": 20_000, "stream": True})
     assert resp.status_code == 200
-    assert up.called == [second, first]
+    assert up.called == [first, second]
 
 
 async def test_failover_can_be_turned_off(

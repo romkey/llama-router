@@ -584,7 +584,7 @@ class Router:
         not chosen again (see ``proxy_json``'s failover).
         """
         table = await self.current_table()
-        result = self.route_with(
+        return self.route_with(
             table,
             model_name,
             endpoint,
@@ -593,11 +593,6 @@ class Router:
             prompt_tokens=prompt_tokens,
             exclude=exclude,
         )
-        if result is not None:
-            self._pm.stats.outages.begin_trial(
-                result.provider.require_id(), result.model_key, endpoint_class(endpoint)
-            )
-        return result
 
     def route_with(
         self,

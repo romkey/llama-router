@@ -354,6 +354,8 @@ class Turn:
     # picked.
     chosen_pid: int | None
     answered_by: str
+    # The answering model's name in routing, without the label above.
+    model_key: str
     user_msg: dict[str, Any]
     upstream: dict[str, Any]
     log: dict[str, Any]
@@ -452,6 +454,7 @@ async def _start_turn(request: Request, body: dict[str, Any]) -> Turn:
         provider,
         chosen_pid,
         answered_by,
+        target.served,
         user_msg,
         upstream,
         log,
@@ -583,7 +586,7 @@ async def send(request: Request) -> JSONResponse:
         async with pm.acquire_provider(pid):
             with pm.stats.outages.watch(
                 pid,
-                turn.answered_by,
+                turn.model_key,
                 turn.log["endpoint"],
                 local=not turn.provider.is_cloud,
             ):
@@ -699,7 +702,7 @@ async def _relay(request: Request, turn: Turn) -> AsyncIterator[bytes]:
             async for chunk in pm.stats.outages.watch_stream(
                 client.chat_completions_stream({**turn.upstream, "stream": True}),
                 pid,
-                turn.answered_by,
+                turn.model_key,
                 turn.log["endpoint"],
                 local=not turn.provider.is_cloud,
             ):

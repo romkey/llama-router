@@ -87,8 +87,8 @@ class Settings(BaseSettings):
     # connection error, a timeout, HTTP 401, 403, 404, 408, 429, 500, 502, 503
     # or 504) before anything was sent to the client. 0: none.
     upstream_failover_attempts: int = 2
-    # New requests avoid a provider's model once a request to it has waited
-    # this long in silence (or three times its usual wait, if longer), without
+    # New requests avoid a provider's model once a streamed request to it has
+    # waited this long in silence (or three times its usual wait, if longer), without
     # waiting for the read timeout. 0: off.
     stall_seconds: float = 60.0
     # Check models that failed on local providers with one token of inference,

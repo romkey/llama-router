@@ -250,6 +250,7 @@ async def proxy_json(
                             result.model_key,
                             endpoint,
                             local=not provider.is_cloud,
+                            long_answer=long_answer_timeout(body),
                         ):
                             reply = await call(client(provider_id), body)
                 except ProviderAtCapacity:

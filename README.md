@@ -141,8 +141,8 @@ When a provider fails a request before anything was sent to the client, the rout
 A failure also takes effect at once for every later request, including conversations bound to the provider by session affinity:
 
 - **The whole provider** is down when it can't be reached or refuses the router's credentials (401), or when two of its models hang.
-- **One model on it** is down when that model times out, drops the connection, or answers 403, 404, 408, 502, 503 or 504. A 500 counts when it happens twice in a row, since one may be the request's own fault. The provider's other models are used as before.
-- A request left waiting in silence for `LLAMA_ROUTER_STALL_SECONDS` (60) already sends new requests elsewhere, without waiting for its timeout.
+- **One model on it** is down when that model times out, drops the connection, or answers 403, 404, 408, 502, 503 or 504. A 500, or a timeout of an unstreamed request for a very long answer, counts when it happens twice in a row, since one may be the request's own fault. The provider's other models are used as before.
+- A streamed request left waiting in silence for `LLAMA_ROUTER_STALL_SECONDS` (60) already sends new requests elsewhere, without waiting for its timeout.
 
 What is down is skipped like an offline provider, through the model's fallback chain. If nothing else is left, requests still go to the provider that failed longest ago, so they take turns rather than stick to one. A strict pin is always honoured.
 

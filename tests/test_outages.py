@@ -337,14 +337,28 @@ async def test_a_stall_diverts_new_requests_before_the_timeout(clock: Clock) -> 
         await waiting
 
 
+async def _waiting(out: OutageTracker, pid: int = 1) -> asyncio.Future[bytes]:
+    stream = out.watch_stream(_silence(), pid, "m", CHAT, local=True)
+    waiting = asyncio.ensure_future(anext(aiter(stream)))
+    await asyncio.sleep(0)
+    return waiting
+
+
+async def _leave(waiting: asyncio.Future[bytes]) -> None:
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
 async def test_a_queue_behind_a_working_stream_is_not_a_stall(clock: Clock) -> None:
     out = OutageTracker(clock)
-    with out.watch(1, "m", CHAT, local=True):
-        clock.t += 50
-        out.succeeded(1, "m", "generate")
-        clock.t += 20
-        out.find_stalls(60.0)
-        assert out.blocking(1, "m", "generate") is None
+    waiting = await _waiting(out)
+    clock.t += 50
+    out.succeeded(1, "m", "generate")
+    clock.t += 20
+    out.find_stalls(60.0)
+    assert out.blocking(1, "m", "generate") is None
+    await _leave(waiting)
 
 
 async def test_a_stall_does_not_switch_models(
@@ -353,12 +367,68 @@ async def test_a_stall_does_not_switch_models(
     a = await _provider(db, "a")
     await _provider(db, "b", ("backup",))
     await db.set_model_fallback("m", "backup")
-    with pm.stats.outages.watch(a, "m", CHAT, local=True):
-        clock.t += 60
-        pm.stats.outages.find_stalls(60.0)
-        assert pm.stats.outages.blocking(a, "m", "generate") is not None
-        assert await _routed(rt) == (a, "m")
-    assert pm.stats.outages.active() == []
+    out = pm.stats.outages
+    waiting = await _waiting(out, a)
+    clock.t += 60
+    out.find_stalls(60.0)
+    assert out.blocking(a, "m", "generate") is not None
+    assert await _routed(rt) == (a, "m")
+    await _leave(waiting)
+
+
+def test_a_slow_unstreamed_answer_is_not_a_stall(clock: Clock) -> None:
+    out = OutageTracker(clock)
+    with out.watch(1, "m", CHAT, local=True):
+        clock.t += 600
+        out.find_stalls(60.0)
+        assert out.blocking(1, "m", "generate") is None
+
+
+def test_the_request_deadline_is_not_the_models_failure(clock: Clock) -> None:
+    out = OutageTracker(clock)
+    for _ in range(3):
+        with (
+            pytest.raises(asyncio.CancelledError),
+            out.watch(1, "m", CHAT, local=True),
+        ):
+            raise asyncio.CancelledError
+    assert not out.any()
+
+
+def test_a_long_answer_timing_out_counts_when_it_repeats(clock: Clock) -> None:
+    out = OutageTracker(clock)
+    for expected in (False, True):
+        with (
+            pytest.raises(httpx.ReadTimeout),
+            out.watch(1, "m", CHAT, local=True, long_answer=True),
+        ):
+            raise httpx.ReadTimeout("x")
+        assert (out.blocking(1, "m", "generate") is not None) is expected
+
+
+async def test_an_empty_stream_ends_the_outage(clock: Clock) -> None:
+    async def empty() -> AsyncIterator[bytes]:
+        chunks: list[bytes] = []
+        for chunk in chunks:
+            yield chunk
+
+    out = OutageTracker(clock)
+    out.failed(1, "m", "generate", HANG, local=False)
+    assert [c async for c in out.watch_stream(empty(), 1, "m", CHAT, local=False)] == []
+    assert not out.any()
+
+
+async def test_routing_alone_does_not_start_a_trial(
+    db: Database, pm: ProviderManager, rt: Router, clock: Clock
+) -> None:
+    a = await _provider(db, "a")
+    out = pm.stats.outages
+    out.failed(a, "m", "generate", HANG, local=False)
+    clock.t += FIRST_RETRY_S
+    await _routed(rt)  # could still be refused before it is sent
+    assert out.blocking(a, "m", "generate") is None
+    with out.watch(a, "m", CHAT, local=False):
+        assert out.blocking(a, "m", "generate") is not None
 
 
 async def test_clients_giving_up_twice_mark_the_model(clock: Clock) -> None:
