@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .endpoints import GENERATE
+from .outages import OutageTracker
 
 # Weight of a new sample in the moving averages.
 _ALPHA = 0.3
@@ -256,6 +257,13 @@ class ProviderStats:
         # Prompt processing speed per (provider, model), tokens per second.
         # Only session affinity reads it, so it never rescores the table.
         self._prompt_tps: dict[tuple[int, str], Ewma] = {}
+        # What is down right now; read live by the router, not the table.
+        self.outages = OutageTracker(clock)
+        self.outages.usual_wait_s = self._usual_wait_s
+
+    def _usual_wait_s(self, provider_id: int, model: str, cls: str) -> float:
+        s = self._models.get((provider_id, model, cls))
+        return (s.ttft_ms.value or 0.0) / 1000 if s is not None else 0.0
 
     def now(self) -> float:
         return self._clock()
@@ -556,6 +564,7 @@ class ProviderStats:
 
     def forget_provider(self, provider_id: int) -> None:
         self._busy_until.pop(provider_id, None)
+        self.outages.forget(provider_id)
         self._tallies.pop(provider_id, None)
         self._requests.pop(provider_id, None)
         self._probes.pop(provider_id, None)

@@ -610,6 +610,8 @@ async def route_within_cap(
         shown = cap if key_over or user_cap is None else user_cap
         whose = "this API key" if key_over or user_cap is None else "this user"
         reason = f"daily spend cap of ${shown or 0.0:.2f} reached for {whose}"
+    if result.trial is not None:
+        result.trial.release()  # refused here: another request may try it
     local = None
     # A strict pin is never rerouted away from its provider, even to local.
     if prefs.locality != "cloud" and not _strictly_pinned(prefs, result):

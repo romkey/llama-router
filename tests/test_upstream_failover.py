@@ -192,8 +192,8 @@ async def test_connect_error_fails_over_and_logs_both_attempts(
     assert "refused" in logged[0]["error_detail"]
 
 
-@pytest.mark.parametrize("code", [429, 502, 503])
-async def test_busy_or_bad_gateway_fails_over(
+@pytest.mark.parametrize("code", [401, 403, 404, 429, 500, 502, 503, 504])
+async def test_provider_side_statuses_fail_over(
     db: Database,
     v1: httpx.AsyncClient,
     up: Upstreams,
@@ -207,7 +207,7 @@ async def test_busy_or_bad_gateway_fails_over(
     assert up.called == [first, second]
 
 
-@pytest.mark.parametrize("code", [400, 401, 403, 404, 422, 500])
+@pytest.mark.parametrize("code", [400, 422])
 async def test_other_statuses_are_answered_not_retried(
     db: Database,
     v1: httpx.AsyncClient,
@@ -222,16 +222,35 @@ async def test_other_statuses_are_answered_not_retried(
     assert up.called == [first]
 
 
-async def test_read_timeout_is_not_retried(
+def _read_timeout() -> BaseException:
+    return httpx.ReadTimeout("slow", request=httpx.Request("POST", URL))
+
+
+async def test_read_timeout_fails_over(
     db: Database, v1: httpx.AsyncClient, up: Upstreams, logged: list[dict[str, Any]]
 ) -> None:
-    first, _ = await _pair(db)
-    up.failures[first] = lambda: httpx.ReadTimeout(
-        "slow", request=httpx.Request("POST", URL)
-    )
+    first, second = await _pair(db)
+    up.failures[first] = _read_timeout
     resp = await _post(v1, await _key(db))
+    assert resp.status_code == 200
+    assert up.called == [first, second]
+
+
+async def test_timeout_of_a_very_long_answer_is_not_retried(
+    db: Database, v1: httpx.AsyncClient, up: Upstreams, logged: list[dict[str, Any]]
+) -> None:
+    first, second = await _pair(db)
+    up.failures[first] = _read_timeout
+    key = await _key(db)
+    resp = await _post(v1, key, {**BODY, "max_tokens": 20_000})
     assert resp.status_code == 504
     assert up.called == [first]
+    # Streamed, it should have started: that is the provider's fault.
+    up.called.clear()
+    up.stream_chunks[first] = []
+    resp = await _post(v1, key, {**BODY, "max_tokens": 20_000, "stream": True})
+    assert resp.status_code == 200
+    assert up.called == [first, second]
 
 
 async def test_failover_can_be_turned_off(
@@ -250,14 +269,19 @@ async def test_failover_can_be_turned_off(
 
 
 async def test_attempts_are_limited(
-    db: Database, v1: httpx.AsyncClient, up: Upstreams, logged: list[dict[str, Any]]
+    db: Database,
+    v1: httpx.AsyncClient,
+    up: Upstreams,
+    logged: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(settings, "upstream_failover_attempts", 1)
     first, second = await _pair(db)
     third = await _provider(db, "third", startup=2000.0)
     for pid in (first, second):
         up.failures[pid] = _connect_error
     resp = await _post(v1, await _key(db))
-    # One extra attempt by default: the third provider is never tried.
+    # One extra attempt: the third provider is never tried.
     assert resp.status_code == 502
     assert up.called == [first, second]
     assert third not in up.called
@@ -285,11 +309,11 @@ async def test_strict_pin_is_not_retried(
     assert resp.status_code == 502
     assert up.called == [first]
 
-    # A lenient pin fails over like any other request.
+    # A lenient pin goes elsewhere while its provider is down.
     up.called.clear()
     lenient = await _key(db, pins={"m": first})
     assert (await _post(v1, lenient)).status_code == 200
-    assert up.called == [first, second]
+    assert up.called == [second]
 
 
 async def test_capped_key_holds_one_estimate_at_a_time(

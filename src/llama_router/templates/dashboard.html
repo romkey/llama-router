@@ -1154,6 +1154,7 @@
                                         <td class="text-end">
                                             <span class="badge {{ 'bg-success' if h.health.score >= 90 else ('bg-warning text-dark' if h.health.score >= 50 else 'bg-danger') }}">{{ h.health.score }}</span>
                                             {% if h.health.circuit_open %}<div class="text-danger">circuit open</div>{% endif %}
+                                            {% for o in h.outages %}<div class="text-danger text-break">{{ o.model or 'provider' }} down: {{ o.reason }}</div>{% endfor %}
                                         </td>
                                         <td>
                                             {% for a in h.addresses %}

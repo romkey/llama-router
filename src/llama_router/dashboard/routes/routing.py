@@ -33,6 +33,7 @@ async def api_routing_table():
         raise HTTPException(status_code=503, detail="router not running")
     table = rt.table or await rt.rebuild()
     out = table.to_dict()
+    out["outages"] = pm.stats.outages.active()
     out["session_affinity"] = {
         "enabled_by_default": rt.session_affinity_default,
         **rt.affinity.stats(),

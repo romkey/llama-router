@@ -32,11 +32,13 @@ from .endpoints import (  # noqa: F401  (re-exported)
     ENDPOINTS,
     PASSTHROUGH_ONLY,
     UnknownEndpointError,
+    endpoint_class,
     normalize_endpoint,
     protocol_for_endpoint,
     resolve_endpoint,
 )
 from .models import ENDPOINT_SUPPORTED, Provider, ProviderStatus
+from .outages import Outage, Trial
 from .pricing import Price
 from .provider_manager import ProviderManager
 
@@ -47,6 +49,7 @@ import contextlib
 from .routing_table import (
     DEFAULT_MODE,
     MODES,
+    TIER_MISSING,
     TIER_OK,
     Candidate,
     ModelAccess,
@@ -82,6 +85,7 @@ class RouteResult:
         "model_key",
         "provider",
         "resolved_model",
+        "trial",
     )
 
     def __init__(
@@ -105,6 +109,9 @@ class RouteResult:
         # When a bound session's provider was weighed against a less busy
         # one: the costs compared and whether the session moved.
         self.affinity: AffinityWeighing | None = None
+        # The claim to try a provider that was down, when this request is the
+        # one that does; it goes with the result (see outages.Trial).
+        self.trial: Trial | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,6 +489,41 @@ class Router:
         ready = tuple(c for c in ranked if busy(c.provider_id) <= 0)
         return ready or ranked
 
+    def _outage(self, c: Candidate) -> Outage | None:
+        """The outage that keeps requests off *c* now, if any."""
+        return self._pm.stats.outages.blocking(c.provider_id, c.model, c.endpoint_class)
+
+    def _not_down(
+        self,
+        table: RoutingTable,
+        ranked: tuple[Candidate, ...],
+        model: str,
+        path: str,
+        mode: str,
+        locality: str | None,
+        hub_only: bool,
+        allowed: frozenset[int] | None = None,
+        exclude: frozenset[int] = frozenset(),
+    ) -> tuple[Candidate, ...]:
+        """*ranked* without what is down; when that leaves nothing, the best
+        of the lower tiers that isn't. Empty when everything is down."""
+        if not self._pm.stats.outages.any():
+            return ranked
+        up = tuple(c for c in ranked if self._outage(c) is None)
+        if up or not ranked:
+            return up
+        return table.rank_where(
+            model,
+            path,
+            mode,
+            lambda c: (
+                c.tier != TIER_MISSING
+                and c.provider_id not in exclude
+                and _eligible(c.provider, locality, hub_only, allowed)
+                and self._outage(c) is None
+            ),
+        )
+
     def _with_room(
         self, ranked: tuple[Candidate, ...], level: int = DEFAULT_LEVEL
     ) -> tuple[Candidate, ...]:
@@ -546,7 +588,7 @@ class Router:
         not chosen again (see ``proxy_json``'s failover).
         """
         table = await self.current_table()
-        return self.route_with(
+        result = self.route_with(
             table,
             model_name,
             endpoint,
@@ -555,6 +597,11 @@ class Router:
             prompt_tokens=prompt_tokens,
             exclude=exclude,
         )
+        if result is not None:
+            result.trial = self._pm.stats.outages.claim_trial(
+                result.provider.require_id(), result.model_key, endpoint_class(endpoint)
+            )
+        return result
 
     def route_with(
         self,
@@ -613,7 +660,22 @@ class Router:
                 allowed,
             )
         if mode == "chaos" and not (pins and model_name in pins) and not private:
-            picked = self._route_chaos(
+            picked = None
+            outages = self._pm.stats.outages
+            if outages.any():
+                cls = endpoint_class(path)
+                picked = self._route_chaos(
+                    table,
+                    model_name,
+                    path,
+                    locality,
+                    hub_only,
+                    access,
+                    exclude,
+                    allowed,
+                    lambda pid, m: outages.blocking(pid, m, cls) is not None,
+                )
+            picked = picked or self._route_chaos(
                 table, model_name, path, locality, hub_only, access, exclude, allowed
             )
             # Would another provider have taken it? Then say why not.
@@ -639,7 +701,14 @@ class Router:
         # Models walked, for the refusal of a key limited to some providers.
         considered: list[str] = []
 
-        for candidate_model in chain:
+        # What is down is passed over like an offline provider, through the
+        # whole fallback chain; only when nothing else is left is it tried.
+        # (Usually nothing is down, and this path is hot: skip the checks.)
+        any_down = self._pm.stats.outages.any()
+        walk = [(True, name) for name in chain]
+        if any_down:
+            walk = [(False, name) for name in chain] + walk
+        for last_resort, candidate_model in walk:
             if candidate_model != target and not table.allows(access, candidate_model):
                 # A fallback never takes a key to a model it may not use.
                 continue
@@ -666,6 +735,13 @@ class Router:
                         outside = not _locality_ok(pinned.provider, locality)
                         logger.warning("Pin for %s ignored: %s", candidate_model, why)
                         pinned = None
+                    if (
+                        pinned is not None
+                        and not strict
+                        and not last_resort
+                        and self._outage(pinned) is not None
+                    ):
+                        pinned = None
                     if pinned is None and strict:
                         raise PinUnavailableError(
                             candidate_model, pid, why or "", outside_locality=outside
@@ -691,7 +767,32 @@ class Router:
             )
             if not ranked:
                 continue
-            ranked = self._with_room(self._not_busy(ranked), queue_level(mode))
+            up = ranked
+            if any_down:
+                up = self._not_down(
+                    table,
+                    ranked,
+                    candidate_model,
+                    path,
+                    mode,
+                    locality,
+                    hub_only,
+                    allowed,
+                    exclude,
+                )
+            if not up:
+                # A stall may only be a slow answer: not worth another model.
+                stalled = tuple(
+                    c for c in ranked if (o := self._outage(c)) and o.stalled
+                )
+                if not last_resort and not stalled:
+                    continue
+                # Take turns, so no request is stuck on one dead provider.
+                last_failure = self._pm.stats.outages.last_failure
+                up = (
+                    min(stalled or ranked, key=lambda c: last_failure(c.provider_id)),
+                )
+            ranked = self._with_room(self._not_busy(up), queue_level(mode))
             chosen = None
             sticky = None
             weighing = None
@@ -1089,6 +1190,12 @@ class Router:
         rows: list[dict[str, Any]] = []
         all_cands = table.all_candidates.get((model, path), ())
         ranked = table.ranked_for(model, path, mode, locality, hub_only, allowed)
+        ranked = (
+            self._not_down(
+                table, ranked, model, path, mode, locality, hub_only, allowed
+            )
+            or ranked
+        )
         ready = self._not_busy(ranked)
         level = queue_level(mode)
         roomy = self._with_room(ready, level)
@@ -1108,6 +1215,14 @@ class Router:
                 step["pin_ignored"] = _why_ineligible(
                     pinned.provider, locality, hub_only, pinned.provider.name, allowed
                 )
+                pinned = None
+            if (
+                pinned is not None
+                and not strict
+                and chosen_id != pid
+                and (o := self._outage(pinned)) is not None
+            ):
+                step["pin_ignored"] = self._pm.stats.outages.explain(o)
                 pinned = None
         # A strict pin that can't be honoured refuses the request outright.
         refused = pid is not None and pinned is None and strict
@@ -1151,6 +1266,13 @@ class Router:
                     row["excluded"] = "another provider is pinned for this model"
                 else:
                     row["warnings"] = list(c.problems)
+            elif (o := self._outage(c)) is not None:
+                why = self._pm.stats.outages.explain(o)
+                if c.provider_id == chosen_id and c.model == chosen_model:
+                    # Everything is down: the least recently failed is tried.
+                    row["warnings"] = [*c.problems, why]
+                else:
+                    row["excluded"] = why
             elif c.provider_id not in ranked_ids:
                 row["excluded"] = "; ".join(c.problems) + (
                     "; healthier providers are available"
@@ -1230,7 +1352,11 @@ class Router:
                     f"({_capacity_text(capacity, first_id)})"
                 )
         else:
-            step["outcome"] = "no provider can serve this model"
+            step["outcome"] = (
+                "every provider of this model is down"
+                if any(self._outage(c) is not None for c in all_cands)
+                else "no provider can serve this model"
+            )
             if pid is not None:
                 step["outcome"] = (
                     "pinned provider is unavailable and no other provider serves it"
@@ -1462,10 +1588,11 @@ class Router:
         access: ModelAccess | None = None,
         exclude: frozenset[int] = frozenset(),
         allowed: frozenset[int] | None = None,
+        down: Callable[[int, str], bool] | None = None,
     ) -> RouteResult | None:
         """Chaos mode: pick a random online provider (one of *allowed*, when
         given) and random eligible model (one the key may use), other than
-        the providers in *exclude*."""
+        the providers in *exclude* and the (provider, model) pairs *down*."""
         protocol = ENDPOINTS[path][0]
         entries = []
         for provider, models in table.chaos.get(protocol, ()):
@@ -1485,6 +1612,11 @@ class Router:
                     for m in models
                     if table.chaos_allows(access, provider.id, m, path)
                 )
+                if not models:
+                    continue
+            if down is not None:
+                pid = provider.require_id()
+                models = tuple(m for m in models if not down(pid, m))
                 if not models:
                     continue
             entries.append((provider, models))

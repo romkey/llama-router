@@ -30,6 +30,7 @@ from ..config import settings
 from ..database import Database
 from ..httpx_errors import describe_httpx_error
 from ..models import Provider, ProviderStatus
+from ..outages import Trial
 from ..quotas import (
     UserLimits,
     check_rate,
@@ -216,6 +217,8 @@ class Target:
     served: str
     # The user chose the provider; otherwise the router did.
     chosen: bool
+    # The router's claim to try a provider that was down.
+    trial: Trial | None = None
 
 
 def _not_found(model: str, provider: Provider | None) -> HTTPException:
@@ -238,7 +241,9 @@ async def _target(
         result = await rt.route(model, path, prefs) if rt is not None else None
         if result is None:
             raise _not_found(model, None)
-        return Target(result.provider, result.backend_model, result.model_key, False)
+        return Target(
+            result.provider, result.backend_model, result.model_key, False, result.trial
+        )
     try:
         pid = int(raw)
     except (TypeError, ValueError) as exc:
@@ -354,10 +359,13 @@ class Turn:
     # picked.
     chosen_pid: int | None
     answered_by: str
+    # The answering model's name in routing, without the label above.
+    model_key: str
     user_msg: dict[str, Any]
     upstream: dict[str, Any]
     log: dict[str, Any]
     admin: bool
+    trial: Trial | None = None
 
 
 async def _start_turn(request: Request, body: dict[str, Any]) -> Turn:
@@ -452,10 +460,12 @@ async def _start_turn(request: Request, body: dict[str, Any]) -> Turn:
         provider,
         chosen_pid,
         answered_by,
+        target.served,
         user_msg,
         upstream,
         log,
         _is_admin(request),
+        target.trial,
     )
 
 
@@ -581,11 +591,18 @@ async def send(request: Request) -> JSONResponse:
     start = time.monotonic()
     try:
         async with pm.acquire_provider(pid):
-            client = get_v1_client(pm, pid)
-            if turn.mode == "image":
-                resp = await client.images_generations(turn.upstream)
-            else:
-                resp = await client.chat_completions(turn.upstream)
+            with pm.stats.outages.watch(
+                pid,
+                turn.model_key,
+                turn.log["endpoint"],
+                local=not turn.provider.is_cloud,
+                trial=turn.trial,
+            ):
+                client = get_v1_client(pm, pid)
+                if turn.mode == "image":
+                    resp = await client.images_generations(turn.upstream)
+                else:
+                    resp = await client.chat_completions(turn.upstream)
     except Exception as exc:
         duration = (time.monotonic() - start) * 1000
         detail = _error_detail(exc)
@@ -690,8 +707,13 @@ async def _relay(request: Request, turn: Turn) -> AsyncIterator[bytes]:
     try:
         async with pm.acquire_provider(pid):
             client = get_v1_client(pm, pid)
-            async for chunk in client.chat_completions_stream(
-                {**turn.upstream, "stream": True}
+            async for chunk in pm.stats.outages.watch_stream(
+                client.chat_completions_stream({**turn.upstream, "stream": True}),
+                pid,
+                turn.model_key,
+                turn.log["endpoint"],
+                local=not turn.provider.is_cloud,
+                trial=turn.trial,
             ):
                 if await request.is_disconnected():
                     stopped = True

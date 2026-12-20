@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from llama_router.__main__ import ServerStartupError, _Server, serve_all
 from llama_router.dashboard import pages
 from llama_router.database import Database
 from llama_router.models import RequestLog
+from llama_router.outages import OutageTracker
 from llama_router.spend import tracker_for
 
 
@@ -110,6 +112,8 @@ async def test_full_queue_drops_and_counts(
 
 
 class _NoStats:
+    outages = OutageTracker(time.monotonic)
+
     def model_entries(self) -> list[Any]:
         return []
 

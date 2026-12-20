@@ -211,7 +211,9 @@ def _labelled_states(question: Any, raw: Any) -> list[tuple[Any, str]]:
 
 async def _distributions(
     provider_id: int, backend_model: str, question: Any, states: list[Any]
-) -> list[d.Distribution]:
+) -> list[d.Distribution | BaseException]:
+    """The answer to each state, or why there is none. Raises when not one
+    was answered."""
     asker = svc.Asker(api_deps.get_pm(), provider_id, backend_model)
     gate = asyncio.Semaphore(FIT_CONCURRENCY)
 
@@ -228,10 +230,19 @@ async def _distributions(
     results = await asyncio.gather(
         *(one(i, s) for i, s in enumerate(states)), return_exceptions=True
     )
+    if all(isinstance(r, BaseException) for r in results):
+        _all_answered(results)
+    return results
+
+
+def _all_answered(
+    results: list[d.Distribution | BaseException],
+) -> list[d.Distribution]:
+    """*results*, raising the most telling error if any state has one."""
     errors = [r for r in results if isinstance(r, BaseException)]
     if errors:
         raise next((e for e in errors if isinstance(e, d.NoLogprobsError)), errors[0])
-    return results  # type: ignore[return-value]
+    return [r for r in results if not isinstance(r, BaseException)]
 
 
 def _fit_and_score(
@@ -285,9 +296,18 @@ async def api_fit_calibration(request: Request) -> JSONResponse:
             ),
         )
     try:
-        dists = await _distributions(
-            provider_id, result.backend_model, question, [s for s, _y in labelled]
-        )
+        with api_deps.get_pm().stats.outages.watch(
+            provider_id,
+            result.model_key,
+            "/v1/systemone",
+            local=not provider.is_cloud,
+            trial=result.trial,
+        ):
+            # One call failing among answered ones doesn't make the model down.
+            results = await _distributions(
+                provider_id, result.backend_model, question, [s for s, _y in labelled]
+            )
+        dists = _all_answered(results)
     except d.NoLogprobsError as exc:
         raise HTTPException(
             status_code=502,
