@@ -126,6 +126,49 @@ def test_rename_carries_earlier_changes_along() -> None:
     assert (p.name, p.status, p.previous_name) == ("new", "added", None)
 
 
+def _named(**names: str) -> Snapshot:
+    """Providers by identity, each with one model called after it."""
+    return {key: {"name": name, "models": [f"m-{key}"]} for key, name in names.items()}
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        # A freed name taken by another provider, at once and later.
+        (
+            [_named(x="a", y="b"), _named(x="b")],
+            [("b", "", "a"), ("b", "removed", None)],
+        ),
+        (
+            [_named(x="a", y="b"), _named(x="a"), _named(x="b")],
+            [("b", "", "a"), ("b", "removed", None)],
+        ),
+        (
+            [_named(x="a", y="b"), _named(x="b", y="c")],
+            [("b", "", "a"), ("c", "", "b")],
+        ),
+        ([_named(x="a"), _named(x="b", y="a")], [("a", "added", None), ("b", "", "a")]),
+        # Swapped between two checks.
+        (
+            [_named(x="a", y="b"), _named(x="b", y="a")],
+            [("a", "", "b"), ("b", "", "a")],
+        ),
+    ],
+)
+def test_reused_names_hide_nothing(
+    steps: list[Snapshot], expected: list[tuple[str, str, str | None]]
+) -> None:
+    changes: list[CatalogChange] = []
+    for before, after in pairwise(steps):
+        changes += diff(before, after)
+    summary = summarize(changes)
+    assert [(p.name, p.status, p.previous_name) for p in summary] == expected
+    # Models are listed only for providers that came or went.
+    assert all(
+        bool(p.models_added or p.models_removed) == bool(p.status) for p in summary
+    )
+
+
 def test_labels() -> None:
     day = date(2026, 12, 21)
     assert range_label(day, day + timedelta(days=1)) == "Monday, 21 December 2026"
