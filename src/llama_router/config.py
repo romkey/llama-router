@@ -185,6 +185,22 @@ class Settings(BaseSettings):
     # Where Hugging Face downloads are stored. Mount the same directory into a
     # llama.cpp server's --models-dir to share models without pushing them.
     hf_models_dir: str = "./hf_models"
+    # Hugging Face archive: an HF_ENDPOINT that keeps every model downloaded
+    # through it for good. It has no sign-in, so it listens on loopback until
+    # opened to a trusted network.
+    hf_archive_enabled: bool = True
+    hf_archive_dir: str = "./hf_archive"
+    hf_archive_host: str = "127.0.0.1"
+    hf_archive_port: int = 9210
+    # Where models come from. Empty: HF_ENDPOINT, else https://huggingface.co.
+    hf_archive_upstream: str = ""
+    # Used for clients that send no token of their own. Everyone who can reach
+    # the archive can then download whatever this token can.
+    hf_archive_token: str = ""
+    # How long to rely on the last answer about what a branch points at.
+    hf_archive_revalidate_seconds: float = 60.0
+    # Files that would leave less than this free are passed on, not archived.
+    hf_archive_min_free_bytes: int = 10 * 1024**3
     # If set, signs dashboard session cookies; otherwise persisted in app_settings.
     # At least MIN_SESSION_SECRET_LENGTH characters.
     session_secret: str = ""

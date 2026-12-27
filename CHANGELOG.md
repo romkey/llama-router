@@ -7,6 +7,15 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Hugging Face archive** (port 9210): set `HF_ENDPOINT` to it and every
+  model downloaded with `hf`, Transformers, vLLM or llama.cpp is kept for
+  good, and still served after it is gated, made private or deleted, or while
+  Hugging Face is down. It never evicts anything. It listens on `127.0.0.1`
+  until `LLAMA_ROUTER_HF_ARCHIVE_HOST` opens it to your network; anyone who
+  can reach it can read everything in it. See the README.
+
 ### Removed
 
 - **The Ollama registry cache** (port 9200), its Cache tab, its

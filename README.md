@@ -17,7 +17,7 @@ Everything lives in the `llama_router` package under `src/`:
 
 | Part | What it does |
 |------|--------------|
-| `__main__.py` | Starts the dashboard, Ollama API and OpenAI API servers and shuts them down cleanly |
+| `__main__.py` | Starts the dashboard, Ollama API, OpenAI API and Hugging Face archive servers and shuts them down cleanly |
 | `config.py` | Settings from `LLAMA_ROUTER_*` environment variables |
 | `api/` | Ollama-compatible API (port 11434), decisions API and the hub's worker socket |
 | `llamacpp_api/` | OpenAI-compatible API (port 8080) |
@@ -25,6 +25,7 @@ Everything lives in the `llama_router` package under `src/`:
 | `worker_link/` | Hub and worker links over one outbound WebSocket |
 | `shared_port.py` | Serves the APIs on the dashboard port too, when enabled |
 | `provider_manager.py`, `probe.py` | Provider lifecycle: discovery, probing, health checks |
+| `hf_archive/` | Permanent archive of Hugging Face models, served as an `HF_ENDPOINT` (port 9210) |
 | `ollama_client.py`, `llamacpp_client.py`, `v1_client.py`, `translate.py` | Clients for backends, and Ollama-to-OpenAI translation |
 | `router.py`, `routing_table.py`, `routing_stats.py`, `affinity.py`, `endpoints.py` | Picking a provider: precomputed tables, live stats, session affinity |
 | `auto_benchmark.py` | Benchmarks models while their providers are idle |
@@ -44,6 +45,7 @@ Everything lives in the `llama_router` package under `src/`:
 - **Unified OpenAI API** — OpenAI-compatible API on port 8080 that routes to any backend
 - **Web Dashboard** — Bootstrap-based management UI on port 80 with provider status, model inventory, benchmarks, request log, and cache management
 - **Single-Port Option** — Set `API_ON_DASHBOARD_PORT=true` to serve both APIs and worker links on port 80 as well, for one port behind a reverse proxy or firewall
+- **Hugging Face Archive** — Point `HF_ENDPOINT` at the router and every model downloaded through it is kept for good, and still served after it is gated or removed
 - **Auto-Discovery** — Probes each backend to recognise the server (Ollama, llama.cpp, vLLM, LiteLLM, Lemonade, LM Studio, SGLang, TGI, KoboldCpp, LocalAI or a cloud service), its protocol, its endpoints and its cheapest health check, and lists its models
 - **Health Checking** — Periodic monitoring of backend availability, including per-address liveness for multi-address providers
 - **Benchmarking** — Measure startup time and tokens/sec per model per provider, by hand or automatically while providers are idle
@@ -787,6 +789,56 @@ Use **List files** to preview what a pattern selects, then click a file to pick
 one quant. Split GGUF files work through a shared volume but cannot be pushed
 to Ollama. Set `HF_TOKEN` for gated or private repositories and `HF_ENDPOINT`
 for a mirror; see `.env.example` for the full list of variables the CLI reads.
+
+## Hugging Face Archive
+
+Point a Hugging Face client at the router and every model it downloads is kept:
+
+```bash
+export HF_ENDPOINT=http://router.local:9210
+hf download Qwen/Qwen3-8B-GGUF Qwen3-8B-Q4_K_M.gguf
+llama-server -hf ggml-org/gemma-3-4b-it-GGUF
+```
+
+The first download streams from Hugging Face while it is stored. Later ones
+come from the archive's disk.
+
+**It is an archive, not a cache.** Nothing expires and nothing is evicted.
+While Hugging Face has a model, `main` means what it means there, and earlier
+versions are kept too. If the model is gated, made private or deleted, or
+Hugging Face cannot be reached, `main` means the last version you archived.
+When the disk is nearly full (`LLAMA_ROUTER_HF_ARCHIVE_MIN_FREE_BYTES`), new
+files are passed on without being stored.
+
+**What is kept** is what clients asked for, such as one quantization, plus the
+full list of the version's files. A download goes on to the end even if the
+client that started it disconnects.
+
+**Who can read it.** The archive has no sign-in, so it listens on `127.0.0.1`
+until you set `LLAMA_ROUTER_HF_ARCHIVE_HOST=0.0.0.0` (and, in Docker, publish
+port 9210). Open it only to a trusted network, never to the internet:
+
+- Everyone who can reach it can read everything in it, **including private and
+  gated models** that someone downloaded through it with their own token.
+- A client's `HF_TOKEN` is used for that client's downloads and never stored,
+  but it crosses your network in the clear unless a proxy adds TLS.
+- `LLAMA_ROUTER_HF_ARCHIVE_TOKEN` is used for clients that send no token. It
+  lets all of them download whatever that token can.
+
+**Clients.** `hf`, anything else built on `huggingface_hub` (Transformers,
+vLLM) and llama.cpp's `-hf` honour `HF_ENDPOINT`. Ollama does not. Datasets,
+Spaces and searches are passed on to Hugging Face and not kept; uploads are
+not supported.
+
+**Files over 50 GB.** `huggingface_hub` refuses to download a single file this
+large without Hugging Face's Xet protocol, which would go around the archive.
+Most large models are split into smaller files. llama.cpp has no such limit.
+
+**On disk** (`LLAMA_ROUTER_HF_ARCHIVE_DIR`) the archive is plain files: each
+version's are under `models/<owner>/<name>/commits/<commit>/files/`, as links
+into `blobs/`, where each file is named by its content hash. You can use or
+copy them without the router (`cp -L`, `rsync -L`). Files are checked against
+their hash before they are stored.
 
 ## Pulling Ollama Models
 
