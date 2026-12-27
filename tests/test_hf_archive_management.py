@@ -596,6 +596,35 @@ async def test_router_downloads_go_through_the_archive(
     assert paths[0].read_bytes() == BIG
 
 
+async def test_repairing_a_damaged_file_repairs_the_providers_copy(
+    rig: Rig, keeper: Keeper, models: Path
+) -> None:
+    await hf_download.download(REPO, "*", None, None, keeper)
+    await drain()
+    ours = models / "org__model/q/big.gguf"
+    config = models / "org__model/config.json"
+    config.unlink()  # deleted by its owner: not brought back
+    for data in (BIG, CONFIG):
+        path = (
+            rig.root
+            / "blobs"
+            / next(
+                e.oid
+                for e in (await rig.archive.resolve(REPO, "main", None)).files.values()
+                if e.size == len(data)
+            )
+        )
+        path.write_bytes(bytes(len(data)))
+    assert ours.read_bytes() != BIG  # the same file
+    await keeper.check(everything=True)
+    assert (await rig.get(BIG_URL)).content == BIG
+    assert (await rig.get(CONFIG_URL)).content == CONFIG
+    await drain()
+    assert ours.read_bytes() == BIG
+    assert ours.samefile(rig.root / "blobs" / sha256(BIG))
+    assert not config.exists()
+
+
 async def test_download_replaces_an_older_file(
     rig: Rig, keeper: Keeper, models: Path
 ) -> None:

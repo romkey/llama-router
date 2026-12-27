@@ -849,7 +849,8 @@ can also:
 
 Once a day the router asks Hugging Face about each model, and reads back files
 it has not checked against their hash for 30 days. One that no longer matches
-is moved to `damaged/`, and fetched again when next asked for.
+is moved to `damaged/`, and fetched again when next asked for; files the router
+linked to it for its providers are then replaced too.
 
 **Clients.** `hf`, anything else built on `huggingface_hub` (Transformers,
 vLLM) and llama.cpp's `-hf` honour `HF_ENDPOINT`. Ollama does not. Datasets,
