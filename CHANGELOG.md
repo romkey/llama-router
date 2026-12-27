@@ -7,6 +7,8 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-27
+
 ### Added
 
 - **Hugging Face archive** (port 9210): set `HF_ENDPOINT` to it and every
