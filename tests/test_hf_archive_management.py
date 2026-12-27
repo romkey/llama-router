@@ -240,6 +240,10 @@ async def test_pinned_version_is_not_deleted(rig: Rig, keeper: Keeper) -> None:
     await keeper.pin(REPO, "main", C1)
     with pytest.raises(ValueError, match="pinned"):
         await keeper.remove(REPO, C1)
+    with pytest.raises(NotArchivedError):
+        await keeper.remove(REPO, C2)
+    # Downloads already begun are not told that the model is gone.
+    assert not rig.archive.deletions[REPO]
     assert (await rig.get(CONFIG_URL)).content == CONFIG
 
 
@@ -369,6 +373,7 @@ async def test_check_goes_on_after_trouble_with_one_model(
     await rig.get(BIG_URL)
     await drain()
     (rig.root / "blobs" / sha256(BIG)).write_bytes(bytes(len(BIG)))
+    (rig.root / "damaged").rmdir()  # made again when needed
 
     def refuse(*_args: object) -> None:
         raise OSError("read-only file system")

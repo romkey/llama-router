@@ -503,10 +503,12 @@ class ArchiveStore:
         except FileNotFoundError:
             return True  # deleted meanwhile
         if hasher.hexdigest() != oid:
+            aside = self._under("damaged", oid)
+            aside.parent.mkdir(exist_ok=True)
             with self._links, contextlib.suppress(FileNotFoundError):
                 # Unless a new download has taken its place meanwhile.
                 if path.stat().st_ino == read.st_ino:
-                    path.replace(self._under("damaged", oid))
+                    path.replace(aside)
                     return False
             return True
         checked = self._read_json(self.root / "checked.json") or {}
