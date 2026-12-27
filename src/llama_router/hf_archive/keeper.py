@@ -271,10 +271,15 @@ class Keeper:
         if repo in self.archive.deleting:
             raise BusyError("this model is being deleted")
         self.archive.deleting.add(repo)
+        untouched = False
         try:
             return await asyncio.to_thread(self.store.remove, repo, commit)
+        except NotArchivedError, ValueError:
+            untouched = True  # refused before anything was deleted
+            raise
         finally:
-            self.archive.deletions[repo] += 1
+            if not untouched:
+                self.archive.deletions[repo] += 1
             self.archive.deleting.discard(repo)
             self.archive.forget_answers()
 
