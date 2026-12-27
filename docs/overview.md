@@ -22,7 +22,8 @@ optionally Sentry, an OpenID Connect provider and an SMTP server.
 - `src/llama_router/hf_archive/`: permanent archive of Hugging Face models, served as an `HF_ENDPOINT`:
   `store.py` files on disk, `hub.py` requests to Hugging Face, `download.py` downloads readable while they
   run, `archive.py` which commit a client gets, `app.py` HTTP, `keeper.py` whole models, checks, pinning and
-  deletion for the dashboard's Archive page (`dashboard/routes/hf_archive.py`). It never evicts anything.
+  deletion for the dashboard's Archive page (`dashboard/routes/hf_archive.py`), and the router's own downloads
+  (`hf_download.py`). It never evicts anything.
 - `src/llama_router/catalog_changes.py`, `catalog_digest.py`, `mailer.py`: finds and sums up provider and model
   changes; the background task that records and emails them; SMTP. `dashboard/routes/changes.py` is the Changes page.
 - `src/llama_router/worker_link/`: hub and worker links.

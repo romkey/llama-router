@@ -1,4 +1,8 @@
-"""Download GGUF models from Hugging Face with the ``hf`` CLI.
+"""Download GGUF models from Hugging Face.
+
+With the Hugging Face archive on, files are fetched into the archive and appear
+here as hard links to it, so there is one copy on disk. With it off, or when
+the archive has no room, the ``hf`` CLI downloads them.
 
 Downloads land in ``LLAMA_ROUTER_HF_MODELS_DIR``, one folder per repository.
 From there a model reaches providers in one of two ways:
@@ -38,6 +42,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import settings
+from .hf_archive.download import DownloadError
+from .hf_archive.hub import HubError
+from .hf_archive.keeper import Keeper, NoRoomError
 
 logger = logging.getLogger(__name__)
 
@@ -254,8 +261,27 @@ def _error_from(stderr: str) -> str:
     return "hf exited with an error"
 
 
-async def plan(repo: str, pattern: str, revision: str | None) -> list[dict[str, Any]]:
-    """Files *pattern* selects in *repo*, from ``hf download --dry-run --json``."""
+def _size(count: int) -> str:
+    """Bytes as the hf command shows them: 4.7G."""
+    size = float(count)
+    for unit in ("", "K", "M", "G"):
+        if size < 1000:
+            return f"{size:.0f}{unit}" if not unit else f"{size:.1f}{unit}"
+        size /= 1000
+    return f"{size:.1f}T"
+
+
+async def plan(
+    repo: str, pattern: str, revision: str | None, archive: Keeper | None = None
+) -> list[dict[str, Any]]:
+    """Files *pattern* selects in *repo*, from the archive or from
+    ``hf download --dry-run --json``."""
+    if archive is not None:
+        try:
+            _snap, entries = await archive.select(repo, pattern, revision)
+        except HubError as exc:
+            raise HfError(exc.message) from exc
+        return [{"file": e.path, "size": _size(e.size)} for e in entries]
     args = ["download", repo, f"--include={pattern}", "--dry-run", "--json"]
     if revision:
         args.append(f"--revision={revision}")
@@ -308,15 +334,46 @@ def _parse_plan(out: str) -> list[dict[str, Any]]:
     return files
 
 
+async def _from_archive(
+    archive: Keeper,
+    repo: str,
+    pattern: str,
+    revision: str | None,
+    target: Path,
+    on_progress: Callable[[str], None] | None,
+) -> list[Path]:
+    def percent(done: int) -> None:
+        if on_progress:
+            on_progress(f"downloading {done}%")
+
+    try:
+        snap, entries = await archive.select(repo, pattern, revision)
+        if not entries:
+            raise HfError(f"no files in {repo} match {pattern}")
+        return await archive.copy_out(snap, entries, target, percent)
+    except HubError as exc:
+        raise HfError(exc.message) from exc
+    except (DownloadError, OSError) as exc:
+        raise HfError(str(exc)) from exc
+
+
 async def download(
     repo: str,
     pattern: str,
     revision: str | None,
     on_progress: Callable[[str], None] | None = None,
+    archive: Keeper | None = None,
 ) -> list[Path]:
     """Download the matching files and return their local paths."""
     target = local_dir_for(repo)
     target.mkdir(parents=True, exist_ok=True)
+    if archive is not None:
+        try:
+            return await _from_archive(
+                archive, repo, pattern, revision, target, on_progress
+            )
+        except NoRoomError:
+            logger.warning("Downloading %s without archiving it: no room", repo)
     # Values ride in the same argument as their option, so none can be
     # mistaken for an option of its own.
     args = ["download", repo, f"--include={pattern}", f"--local-dir={target}"]

@@ -772,8 +772,8 @@ See [docs/workers.md](docs/workers.md) for the wire protocol.
 
 ## Hugging Face Downloads
 
-The Models tab can download GGUF models from Hugging Face with the `hf` CLI
-and deliver them to providers:
+The Models tab can download GGUF models from Hugging Face and deliver them to
+providers:
 
 - **Ollama providers:** the router uploads the file as a blob and creates the
   model, so remote Ollama servers need no internet access or shared disk.
@@ -789,7 +789,14 @@ request bodies; download on the worker itself instead.
 Use **List files** to preview what a pattern selects, then click a file to pick
 one quant. Split GGUF files work through a shared volume but cannot be pushed
 to Ollama. Set `HF_TOKEN` for gated or private repositories and `HF_ENDPOINT`
-for a mirror; see `.env.example` for the full list of variables the CLI reads.
+for a mirror; see `.env.example` for the full list of variables.
+
+These downloads go through the [archive](#hugging-face-archive), and
+`LLAMA_ROUTER_HF_MODELS_DIR` gets hard links to the archived files, so a model
+takes disk space once. That needs both directories on the same file system, as
+in the Docker image; otherwise files are copied. **Models downloaded with the
+router's `HF_TOKEN` can then be read by everyone who can reach the archive.**
+With the archive off or its disk nearly full, the `hf` CLI downloads instead.
 
 ## Hugging Face Archive
 
@@ -832,10 +839,11 @@ it, and warns about files that disappeared from the current version, damaged
 files and a filling disk. Everyone who can sign in can see it. Administrators
 can also:
 
-- archive a whole model, using `LLAMA_ROUTER_HF_ARCHIVE_TOKEN` or else the
-  router's `HF_TOKEN`;
+- archive a whole model, using the router's `HF_TOKEN` or else
+  `LLAMA_ROUTER_HF_ARCHIVE_TOKEN`;
 - pin `main` to an archived version, whatever Hugging Face says;
-- delete a version or a model. Nothing else ever deletes archived files.
+- delete a version or a model. Nothing else ever deletes archived files. Files
+  the router downloaded for its providers stay in `LLAMA_ROUTER_HF_MODELS_DIR`.
 
 Once a day the router asks Hugging Face about each model, and reads back files
 it has not checked against their hash for 30 days. One that no longer matches

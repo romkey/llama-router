@@ -239,7 +239,8 @@ async def api_hf_env(request: Request):
         hf_download.hf_executable()
         available = True
     except hf_download.HfError:
-        available = False
+        # The archive downloads without it.
+        available = deps.hf_archive_if_running() is not None
     return JSONResponse(
         {
             "hf_available": available,
@@ -260,7 +261,9 @@ async def api_hf_files(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
-        files = await hf_download.plan(repo, pattern, revision)
+        files = await hf_download.plan(
+            repo, pattern, revision, deps.hf_archive_if_running()
+        )
     except hf_download.HfError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     models = hf_download.model_files([f["file"] for f in files])
@@ -387,7 +390,9 @@ async def api_hf_pull(request: Request):
             def on_progress(text: str) -> None:
                 entry["progress"] = f"{repo}: {text}"
 
-            paths = await hf_download.download(repo, pattern, revision, on_progress)
+            paths = await hf_download.download(
+                repo, pattern, revision, on_progress, deps.hf_archive_if_running()
+            )
             models = [
                 p
                 for p in paths

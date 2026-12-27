@@ -360,6 +360,25 @@ class ArchiveStore:
     def free_bytes(self) -> int:
         return shutil.disk_usage(self.root).free
 
+    def export(self, entry: Entry, path: Path) -> None:
+        """Put an archived file at *path*, outside the archive: as a hard link,
+        which takes no more disk space, or else as a copy."""
+        blob = self.blob_path(entry.oid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.samefile(blob):
+            return
+        tmp = path.with_name(f".{path.name}.{entry.oid[:12]}.tmp")
+        tmp.unlink(missing_ok=True)
+        try:
+            try:
+                tmp.hardlink_to(blob)
+            except OSError:  # another disk, or a file system without links
+                shutil.copyfile(blob, tmp)
+            tmp.replace(path)
+        finally:
+            # replace() does nothing when both are links to one file.
+            tmp.unlink(missing_ok=True)
+
     # --- what is here -------------------------------------------------------
 
     def repos(self) -> list[str]:
@@ -428,9 +447,10 @@ class ArchiveStore:
             for name in mine - self._linked_blobs(self.root / "models"):
                 blob = self.blob_path(name)
                 with contextlib.suppress(FileNotFoundError):
-                    size = blob.stat().st_size
+                    stat = blob.stat()
                     blob.unlink()
-                    freed += size
+                    # Another link to it (see export) still holds the space.
+                    freed += stat.st_size if stat.st_nlink == 1 else 0
             return freed
 
     def _forget_commit(self, repo: str, commit: str) -> None:
