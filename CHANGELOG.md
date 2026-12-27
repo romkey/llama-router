@@ -15,6 +15,10 @@ described in their git tags and GitHub Releases.
   Hugging Face is down. It never evicts anything. It listens on `127.0.0.1`
   until `LLAMA_ROUTER_HF_ARCHIVE_HOST` opens it to your network; anyone who
   can reach it can read everything in it. See the README.
+- **Archive page** (Tools menu): what the Hugging Face archive holds, how
+  complete each version is, whether Hugging Face still offers it, and warnings
+  about vanished or damaged files and a filling disk. Administrators can
+  archive whole models, pin `main` to an earlier version, and delete.
 - **Changes page and email digests**: the router records providers and models
   that are added, removed or renamed, and the new Changes page (Tools menu,
   `GET /api/changes`) shows them by day or by week, back through earlier

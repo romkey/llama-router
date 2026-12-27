@@ -1,0 +1,243 @@
+{% extends "base.html" %}
+{% block title %}Archive - llama-router{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+    <h1 class="h2 mb-0"><i class="bi bi-archive me-2" aria-hidden="true"></i>Hugging Face archive</h1>
+    {% if archive_on and not read_only %}
+    <button type="button" class="btn btn-sm btn-outline-secondary" id="archive-check">Check everything now</button>
+    {% endif %}
+</div>
+{% if not archive_on %}
+<div class="alert alert-warning">The archive is off. Set <code>LLAMA_ROUTER_HF_ARCHIVE_ENABLED=true</code> and check that its folder can be written to, then restart the router.</div>
+{% else %}
+<p class="text-muted">Models downloaded through the archive are kept for good, and still served after they are gated or removed.
+    To use it, set <code>HF_ENDPOINT=http://<span id="archive-host">router</span>:{{ archive_port }}</code> where the model is downloaded.</p>
+{% if archive_local_only %}
+<div class="alert alert-info py-2">Only this machine can use the archive. To open it to your network, set <code>LLAMA_ROUTER_HF_ARCHIVE_HOST=0.0.0.0</code>. It has no sign-in: anyone who can reach it can download everything in it.</div>
+{% endif %}
+<div id="archive-message" class="alert d-none" role="alert"></div>
+<div id="archive-warnings"></div>
+<p id="archive-space" class="mb-3"></p>
+
+{% if not read_only %}
+<form id="archive-add" class="row g-2 align-items-end mb-3">
+    <div class="col-sm-6 col-md-5">
+        <label class="form-label" for="archive-repo">Archive a whole model</label>
+        <input class="form-control" id="archive-repo" placeholder="owner/name" required maxlength="193" autocomplete="off">
+    </div>
+    <div class="col-sm-3 col-md-2">
+        <label class="form-label" for="archive-revision">Branch or commit</label>
+        <input class="form-control" id="archive-revision" placeholder="main" maxlength="200" autocomplete="off">
+    </div>
+    <div class="col-auto"><button type="submit" class="btn btn-primary">Archive all files</button></div>
+    <div class="form-text">This downloads every file, including every quantization in a GGUF repository.</div>
+</form>
+{% endif %}
+<div id="archive-jobs" role="status"></div>
+<div id="archive-models"><p class="text-muted">Loading…</p></div>
+
+<script>
+(function() {
+    const READ_ONLY = {{ 'true' if read_only else 'false' }};
+    const byId = function(id) { return document.getElementById(id); };
+    let timer = null;
+    let shown = '';
+    byId('archive-host').textContent = location.hostname;
+
+    // Text always goes in as text: names come from Hugging Face.
+    function el(tag, cls, text) {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined) node.textContent = text;
+        return node;
+    }
+    function size(n) {
+        const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+        let i = 0;
+        while (n >= 1000 && i < units.length - 1) { n /= 1000; i += 1; }
+        return (i && n < 100 ? n.toFixed(1) : Math.round(n)) + ' ' + units[i];
+    }
+    function day(seconds) { return new Date(seconds * 1000).toLocaleDateString(); }
+    function say(text, cls) {
+        const box = byId('archive-message');
+        box.className = 'alert alert-' + cls;
+        box.textContent = text;
+    }
+    function send(path, body) {
+        return fetch(path, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body)
+        }).then(function(r) {
+            return r.json().catch(function() { return {}; }).then(function(d) {
+                if (!r.ok) throw new Error(d.detail || 'The router answered ' + r.status);
+                return d;
+            });
+        });
+    }
+    function act(path, body, done) {
+        return send(path, body).then(function(d) { say(done(d), 'success'); load(); })
+            .catch(function(e) { say(e.message, 'danger'); });
+    }
+    function button(label, cls, name, click) {
+        const b = el('button', 'btn btn-sm btn-outline-' + cls, label);
+        b.type = 'button';
+        b.setAttribute('aria-label', label + ' ' + name);
+        b.addEventListener('click', click);
+        return b;
+    }
+
+    function warnings(data) {
+        const box = byId('archive-warnings');
+        box.replaceChildren();
+        if (data.free_bytes < data.min_free_bytes) {
+            box.append(el('div', 'alert alert-danger', 'The disk is nearly full: new files are passed on without being archived. Free some space, or move ' + data.directory + ' to a larger disk.'));
+        } else if (data.free_bytes < 2 * data.min_free_bytes) {
+            box.append(el('div', 'alert alert-warning', 'The disk is filling up. Archiving stops when less than ' + size(data.min_free_bytes) + ' is free.'));
+        }
+        if (data.damaged) {
+            box.append(el('div', 'alert alert-danger', data.damaged + ' archived file(s) no longer matched their hash and were moved to ' + data.directory + '/damaged. This can be a sign of a failing disk. They are downloaded again when next asked for, if Hugging Face still has them.'));
+        }
+    }
+
+    function jobs(data) {
+        const box = byId('archive-jobs');
+        box.replaceChildren();
+        if (data.checking) box.append(el('div', 'alert alert-info py-2', 'Checking the archive…'));
+        data.jobs.forEach(function(j) {
+            const name = j.repo + ' (' + j.revision + ')';
+            if (j.status === 'failed') {
+                box.append(el('div', 'alert alert-danger py-2', 'Archiving all of ' + name + ' failed: ' + j.error + '. What arrived is kept; start it again to continue.'));
+            } else if (j.status === 'running') {
+                box.append(el('div', 'alert alert-info py-2', 'Archiving all of ' + name + ': ' + j.files_done + ' of ' + j.files + ' files, ' + size(j.bytes_done) + ' of ' + size(j.bytes) + (j.current ? '. Now: ' + j.current : '')));
+            }
+        });
+    }
+
+    function standing(m) {
+        const s = m.status;
+        if (!s.code) return el('span', 'badge text-bg-secondary', 'not checked yet');
+        if (s.code === 200) return el('span', 'badge text-bg-success', 'on Hugging Face');
+        const b = el('span', 'badge text-bg-warning', 'not available from Hugging Face since ' + day(s.since));
+        b.title = s.message || '';
+        return b;
+    }
+
+    function versionRow(m, v) {
+        const row = el('tr');
+        const name = m.repo + ' ' + v.commit.slice(0, 12);
+        const pinned = m.pins.main === v.commit;
+        const first = el('td');
+        first.append(el('code', '', v.commit.slice(0, 12)));
+        v.refs.forEach(function(r) { first.append(' ', el('span', 'badge text-bg-secondary', r)); });
+        if (pinned) first.append(' ', el('span', 'badge text-bg-primary', 'main is pinned here'));
+        row.append(first, el('td', 'text-nowrap', v.seen_at ? day(v.seen_at) : '—'));
+        const state = el('td');
+        state.append(el('span', 'badge text-bg-' + (v.complete ? 'success' : 'secondary'), v.complete ? 'complete' : 'partial'),
+            ' ' + v.files_archived + ' of ' + v.files + ' files, ' + size(v.bytes_archived) + ' of ' + size(v.bytes));
+        row.append(state);
+        if (!READ_ONLY) {
+            const cell = el('td', 'text-end');
+            const group = el('div', 'd-flex flex-wrap gap-1 justify-content-end');
+            if (!v.complete) group.append(button('Archive all files', 'primary', name, function() {
+                act('/api/archive/models', {repo: m.repo, revision: v.commit}, function() { return 'Archiving all of ' + name + '.'; });
+            }));
+            if (pinned) {
+                group.append(button('Unpin main', 'secondary', name, function() {
+                    act('/api/archive/pin', {repo: m.repo, ref: 'main', commit: null}, function() { return 'main of ' + m.repo + ' follows Hugging Face again.'; });
+                }));
+            } else {
+                group.append(button('Pin main here', 'secondary', name, function() {
+                    act('/api/archive/pin', {repo: m.repo, ref: 'main', commit: v.commit}, function() { return 'main of ' + m.repo + ' now means ' + v.commit.slice(0, 12) + ', whatever Hugging Face says.'; });
+                }));
+                group.append(button('Delete version', 'danger', name, function() {
+                    if (confirm('Delete version ' + name + ' from the archive? If Hugging Face no longer has it, it cannot be recovered.')) {
+                        act('/api/archive/delete', {repo: m.repo, commit: v.commit}, function(d) { return 'Deleted ' + name + '; ' + size(d.freed_bytes) + ' freed.'; });
+                    }
+                }));
+            }
+            cell.append(group);
+            row.append(cell);
+        }
+        return row;
+    }
+
+    function card(m) {
+        const box = el('div', 'card mb-3');
+        const head = el('div', 'card-header d-flex flex-wrap align-items-center gap-2');
+        head.append(el('h2', 'h5 mb-0 text-break', m.repo), standing(m));
+        if (!READ_ONLY) {
+            const del = button('Delete model', 'danger', m.repo, function() {
+                if (confirm('Delete every archived version of ' + m.repo + '? If Hugging Face no longer has it, it cannot be recovered.')) {
+                    act('/api/archive/delete', {repo: m.repo, commit: null}, function(d) { return 'Deleted ' + m.repo + '; ' + size(d.freed_bytes) + ' freed.'; });
+                }
+            });
+            del.classList.add('ms-auto');
+            head.append(del);
+        }
+        const body = el('div', 'card-body');
+        if (m.vanished.length) {
+            const note = el('details', 'alert alert-warning py-2');
+            note.append(el('summary', '', m.vanished.length + ' archived file(s) are no longer in the current version on Hugging Face'));
+            const list = el('ul', 'mb-0');
+            m.vanished.forEach(function(p) { list.append(el('li', 'text-break', p)); });
+            note.append(list);
+            body.append(note);
+        }
+        const wrap = el('div', 'table-responsive');
+        const table = el('table', 'table table-sm align-middle mb-0');
+        const top = el('tr');
+        ['Version', 'First seen', 'Archived'].forEach(function(t) { top.append(el('th', '', t)); });
+        if (!READ_ONLY) { const th = el('th'); th.append(el('span', 'visually-hidden', 'Actions')); top.append(th); }
+        const thead = el('thead');
+        thead.append(top);
+        const rows = el('tbody');
+        m.versions.forEach(function(v) { rows.append(versionRow(m, v)); });
+        table.append(thead, rows);
+        wrap.append(table);
+        body.append(wrap);
+        box.append(head, body);
+        return box;
+    }
+
+    function load() {
+        clearTimeout(timer);
+        return fetch('/api/archive').then(function(r) {
+            if (!r.ok) throw new Error('The router answered ' + r.status);
+            return r.json();
+        }).then(function(data) {
+            byId('archive-space').textContent = data.models.length + ' model(s), ' + size(data.used_bytes) + ' used, ' + size(data.free_bytes) + ' free in ' + data.directory;
+            warnings(data);
+            jobs(data);
+            // Redrawn only when it changed, so focus and open lists survive.
+            const now = JSON.stringify(data.models);
+            if (now !== shown) {
+                shown = now;
+                byId('archive-models').replaceChildren(...(data.models.length
+                    ? data.models.map(card)
+                    : [el('p', 'text-muted', 'Nothing is archived yet.')]));
+            }
+            const busy = data.checking || data.jobs.some(function(j) { return j.status === 'running'; });
+            timer = setTimeout(load, busy ? 3000 : 30000);
+        }).catch(function(e) {
+            say('The archive could not be read: ' + e.message, 'danger');
+            timer = setTimeout(load, 30000);
+        });
+    }
+
+    if (!READ_ONLY) {
+        byId('archive-add').addEventListener('submit', function(e) {
+            e.preventDefault();
+            const repo = byId('archive-repo').value.trim();
+            act('/api/archive/models', {repo: repo, revision: byId('archive-revision').value.trim() || 'main'}, function() { return 'Archiving all of ' + repo + '.'; });
+        });
+        byId('archive-check').addEventListener('click', function() {
+            act('/api/archive/check', {}, function() { return 'Checking every model and file. This can take a while.'; });
+        });
+    }
+    load();
+})();
+</script>
+{% endif %}
+{% endblock %}

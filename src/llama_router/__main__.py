@@ -24,8 +24,9 @@ from .dashboard.app import app as dash_app
 from .dashboard.initial_admin import ensure_initial_admin
 from .dashboard.oidc import CALLBACK_PATH, OIDCConfig
 from .database import Database
-from .hf_archive import archive_from_settings
+from .hf_archive import archive_from_settings, keeper_from_settings
 from .hf_archive.app import create_app as create_hf_archive
+from .hf_archive.keeper import Keeper
 from .key_lifecycle import IdleSweep
 from .llamacpp_api import deps as lcpp_deps
 from .llamacpp_api.app import app as lcpp_app
@@ -193,7 +194,7 @@ async def run() -> int:
         await db.close()
 
 
-async def _archive_server() -> _Server | None:
+async def _archive_server() -> tuple[_Server, Keeper] | None:
     """The Hugging Face archive's server, or None when it is off or has
     nowhere to store models: routing goes on without it."""
     if not settings.hf_archive_enabled:
@@ -207,7 +208,9 @@ async def _archive_server() -> _Server | None:
         return None
     # httpx logs every URL, and those of Hugging Face's CDN are signed.
     logging.getLogger("httpx").addFilter(HideSignedUrls())
-    return _Server(
+    keeper = keeper_from_settings(archive)
+    keeper.start()
+    server = _Server(
         uvicorn.Config(
             create_hf_archive(archive),
             host=settings.hf_archive_host,
@@ -218,6 +221,7 @@ async def _archive_server() -> _Server | None:
             timeout_graceful_shutdown=5,
         )
     )
+    return server, keeper
 
 
 async def _serve(db: Database) -> int:
@@ -292,9 +296,10 @@ async def _serve(db: Database) -> int:
         _Server(lcpp_config),
     ]
 
-    archive_server = await _archive_server()
-    if archive_server is not None:
-        servers.append(archive_server)
+    archive = await _archive_server()
+    if archive is not None:
+        servers.append(archive[0])
+    dash_deps.init_hf_archive(archive[1] if archive else None)
 
     logger.info(
         "Starting llama-router: dashboard on :%d, Ollama API on :%d, "
@@ -303,7 +308,7 @@ async def _serve(db: Database) -> int:
         settings.api_port,
         settings.llamacpp_port,
         f"on {settings.hf_archive_host}:{settings.hf_archive_port}"
-        if archive_server is not None
+        if archive is not None
         else "off",
     )
 
@@ -332,6 +337,8 @@ async def _serve(db: Database) -> int:
         logger.error("Shutting down: %s", exc)
         return 1
     finally:
+        if archive is not None:
+            await archive[1].stop()
         await worker_link.stop()
         await auto_bench.stop()
         await idle_sweep.stop()

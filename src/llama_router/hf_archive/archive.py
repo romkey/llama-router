@@ -46,7 +46,7 @@ class Archive:
         self.hub = hub
         self._own_token = token or None
         self._revalidate = revalidate_seconds
-        self._min_free = min_free_bytes
+        self.min_free_bytes = min_free_bytes
         self._clock = clock
         self._downloads: dict[str, Download] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -65,6 +65,13 @@ class Archive:
             task.cancel()
         await asyncio.gather(*list(self._tasks), return_exceptions=True)
         await self.hub.close()
+
+    def forget_answers(self) -> None:
+        """Ask the Hub again, after the archive's contents changed."""
+        self._resolved.clear()
+
+    def downloading(self, repo: str) -> bool:
+        return any(d.repo == repo for d in self._downloads.values())
 
     def token_for(self, client_token: str | None) -> str | None:
         """The client's own token, else the archive's."""
@@ -127,6 +134,12 @@ class Archive:
         if is_commit(revision):
             snap = await asyncio.to_thread(self.store.snapshot, repo, revision)
             return snap or await self._record(repo, revision, token)
+
+        pinned = await asyncio.to_thread(self.store.pin, repo, revision)
+        if pinned is not None:
+            snap = await asyncio.to_thread(self.store.snapshot, repo, pinned)
+            if snap is not None:
+                return snap
 
         key = (repo, revision, token)
         known = self._resolved.get(key)
@@ -271,13 +284,7 @@ class Archive:
         """Whether the file is in the archive. Lists it under this commit too:
         it may have arrived with another one."""
 
-        def look() -> bool:
-            if not self.store.has_blob(entry):
-                return False
-            self.store.link(snap.repo, snap.commit, entry)
-            return True
-
-        return await asyncio.to_thread(look)
+        return await asyncio.to_thread(self.store.link, snap.repo, snap.commit, entry)
 
     async def fallback(
         self, repo: str, revision: str, path: str
@@ -308,7 +315,7 @@ class Archive:
         """Whether the file fits, next to the downloads already running."""
         free = await asyncio.to_thread(self.store.free_bytes)
         pending = sum(d.remaining for d in self._downloads.values())
-        return free - pending - entry.size >= self._min_free
+        return free - pending - entry.size >= self.min_free_bytes
 
     async def download(
         self, snap: Snapshot, entry: Entry, client_token: str | None

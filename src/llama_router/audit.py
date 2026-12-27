@@ -162,6 +162,10 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     "workers.api_delete_worker": ("worker.delete", "worker"),
     "workers.api_set_hub_providers": ("worker_link.shared_providers", "system"),
     "workers.api_new_router_id": ("system.router_id", "system"),
+    "hf_archive.api_archive_model": ("hf_archive.archive_model", "hf_archive"),
+    "hf_archive.api_archive_check": ("hf_archive.check", "hf_archive"),
+    "hf_archive.api_archive_pin": ("hf_archive.pin", "hf_archive"),
+    "hf_archive.api_archive_delete": ("hf_archive.delete", "hf_archive"),
     "workers.api_worker_link_expose": ("worker_link.expose", "system"),
     "workers.api_worker_link_save": ("worker_link.update", "system"),
 }

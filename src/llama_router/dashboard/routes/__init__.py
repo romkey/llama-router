@@ -10,6 +10,7 @@ from . import (
     benchmarks,
     changes,
     health,
+    hf_archive,
     home,
     login,
     model_aliases,
@@ -35,5 +36,6 @@ for _tab in (
     workers,
     audit,
     changes,
+    hf_archive,
 ):
     router.include_router(_tab.router)

@@ -61,7 +61,7 @@ async def test_navigation_stays_consistent_across_pages(
         expected.extend(["/#keys-pane", "/#routing-pane", "/users", "/audit"])
     else:
         expected.append("/#log-pane")
-    expected.extend(["/decisions", "/chat", "/changes"])
+    expected.extend(["/decisions", "/chat", "/changes", "/archive"])
 
     for path in pages:
         response = await client.get(path)

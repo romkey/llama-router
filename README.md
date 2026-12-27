@@ -826,6 +826,21 @@ port 9210). Open it only to a trusted network, never to the internet:
 - `LLAMA_ROUTER_HF_ARCHIVE_TOKEN` is used for clients that send no token. It
   lets all of them download whatever that token can.
 
+**Managing it.** The dashboard's Archive page (Tools menu) lists each model
+with its versions, how complete they are and whether Hugging Face still offers
+it, and warns about files that disappeared from the current version, damaged
+files and a filling disk. Everyone who can sign in can see it. Administrators
+can also:
+
+- archive a whole model, using `LLAMA_ROUTER_HF_ARCHIVE_TOKEN` or else the
+  router's `HF_TOKEN`;
+- pin `main` to an archived version, whatever Hugging Face says;
+- delete a version or a model. Nothing else ever deletes archived files.
+
+Once a day the router asks Hugging Face about each model, and reads back files
+it has not checked against their hash for 30 days. One that no longer matches
+is moved to `damaged/`, and fetched again when next asked for.
+
 **Clients.** `hf`, anything else built on `huggingface_hub` (Transformers,
 vLLM) and llama.cpp's `-hf` honour `HF_ENDPOINT`. Ollama does not. Datasets,
 Spaces and searches are passed on to Hugging Face and not kept; uploads are
