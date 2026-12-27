@@ -4,6 +4,7 @@ from .api_keys import ApiKeyRepository
 from .audit import AuditRepository
 from .base import Repository
 from .benchmarks import BenchmarkRepository
+from .catalog import CatalogRepository
 from .chat import ChatRepository
 from .decisions import DecisionRepository
 from .management_keys import ManagementKeyRepository
@@ -18,6 +19,7 @@ __all__ = [
     "ApiKeyRepository",
     "AuditRepository",
     "BenchmarkRepository",
+    "CatalogRepository",
     "ChatRepository",
     "DashboardUserRepository",
     "DecisionRepository",

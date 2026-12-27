@@ -1,9 +1,11 @@
 import ipaddress
 import re
+from email.utils import parseaddr
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine import make_url
 from sqlalchemy.engine.url import URL
@@ -44,6 +46,21 @@ class Settings(BaseSettings):
     # (empty: off), and which events (comma-separated names, or "all").
     alert_webhook_url: str = ""
     alert_events: str = "all"
+    # Outgoing email, for the digests of provider and model changes users
+    # choose on their Account page. An empty host turns email off.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    # "starttls" (usually port 587), "tls" (usually 465) or "none".
+    smtp_security: Literal["starttls", "tls", "none"] = "starttls"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    # Sender: an address, or "Name <address>". Required with smtp_host.
+    smtp_from: str = ""
+    # Hour of the day (server time zone) from which digests go out; weekly
+    # ones on Mondays.
+    digest_hour: int = Field(default=8, ge=0, le=23)
+    # Days recorded provider and model changes are kept (0: forever).
+    catalog_changes_retention_days: int = 365
     # A read timeout on a request that asked for more output tokens than this
     # is blamed on the request, not the provider, so it does not count
     # toward the provider's circuit breaker.
@@ -211,6 +228,9 @@ class Settings(BaseSettings):
     # file (mode 0600) to encrypt provider keys and pepper client key hashes.
     # Empty: secret.key in the directory holding database_path.
     secret_key_path: str = ""
+    # External base URL of the dashboard, for links in emails. Empty uses
+    # oidc_redirect_base_url, else dashboard_webauthn_origin, else no links.
+    dashboard_url: str = ""
     # Always mark session cookies Secure (sent over TLS only). Without it they
     # are Secure whenever the request came over HTTPS, directly or through a
     # proxy that sets X-Forwarded-Proto: https.
@@ -287,6 +307,15 @@ class Settings(BaseSettings):
                 f"{MIN_SESSION_SECRET_LENGTH} characters (generate one with "
                 f"`openssl rand -base64 48`); to replace a short one, set the old "
                 f"value as LLAMA_ROUTER_SESSION_SECRET_PREVIOUS"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_smtp(self) -> Settings:
+        if self.smtp_host and "@" not in parseaddr(self.smtp_from)[1]:
+            raise ValueError(
+                "LLAMA_ROUTER_SMTP_HOST requires LLAMA_ROUTER_SMTP_FROM, "
+                "the address emails are sent from"
             )
         return self
 

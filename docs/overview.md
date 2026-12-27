@@ -6,7 +6,7 @@
 :11434, OpenAI API :8080, Hugging Face archive :9210.
 **Talks to:** LLM backends over HTTP; SQLite by default (PostgreSQL or MySQL
 optional); other llama-routers over WebSocket worker links; Hugging Face;
-optionally Sentry and an OpenID Connect provider.
+optionally Sentry, an OpenID Connect provider and an SMTP server.
 
 ## Files
 
@@ -22,6 +22,8 @@ optionally Sentry and an OpenID Connect provider.
 - `src/llama_router/hf_archive/`: permanent archive of Hugging Face models, served as an `HF_ENDPOINT`:
   `store.py` files on disk, `hub.py` requests to Hugging Face, `download.py` downloads readable while they
   run, `archive.py` which commit a client gets, `app.py` HTTP. It never evicts anything.
+- `src/llama_router/catalog_changes.py`, `catalog_digest.py`, `mailer.py`: finds and sums up provider and model
+  changes; the background task that records and emails them; SMTP. `dashboard/routes/changes.py` is the Changes page.
 - `src/llama_router/worker_link/`: hub and worker links.
 - `src/llama_router/router_identity.py`: router ID, loop guard (`X-Llama-Router-Path`).
 - `src/llama_router/provider_manager.py`, `probe.py`: discovery, probing, health.

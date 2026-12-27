@@ -59,6 +59,7 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     "users.users_delete": ("user.delete", "user"),
     "users.users_set_password": ("user.password", "user"),
     "users.account_change_password": ("account.password", "user"),
+    "changes.account_digest": ("account.digest", "user"),
     "users.users_approve": ("user.approve", "user"),
     "users.users_unapprove": ("user.unapprove", "user"),
     "users.users_limits": ("user.limits", "user"),

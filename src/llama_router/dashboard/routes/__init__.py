@@ -8,6 +8,7 @@ from . import (
     api_keys,
     audit,
     benchmarks,
+    changes,
     health,
     home,
     login,
@@ -33,5 +34,6 @@ for _tab in (
     model_aliases,
     workers,
     audit,
+    changes,
 ):
     router.include_router(_tab.router)

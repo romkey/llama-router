@@ -33,4 +33,4 @@ htmlcov/
 data/
 model_cache/
 hf_models/
-hf_archive/
+/hf_archive/
