@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Changes - llama-router{% endblock %}
+
+{% macro models(names, label, icon, color) %}
+{% if names %}
+<div class="mt-2">
+    <h4 class="h6 text-{{ color }} mb-1"><i class="bi bi-{{ icon }} me-1" aria-hidden="true"></i>{{ names | length }} model{{ '' if names | length == 1 else 's' }} {{ label }}</h4>
+    <ul class="list-unstyled mb-0 ms-4">
+        {% for m in names[:25] %}<li class="text-break"><code>{{ m }}</code></li>{% endfor %}
+    </ul>
+    {% if names | length > 25 %}
+    <details class="ms-4">
+        <summary>{{ names | length - 25 }} more</summary>
+        <ul class="list-unstyled mb-0">
+            {% for m in names[25:] %}<li class="text-break"><code>{{ m }}</code></li>{% endfor %}
+        </ul>
+    </details>
+    {% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro pager() %}
+<div class="d-flex justify-content-between gap-2">
+    {% if update.older %}<a class="btn btn-sm btn-outline-secondary" rel="prev" href="/changes?view={{ update.view }}&amp;start={{ update.older }}"><i class="bi bi-chevron-left me-1" aria-hidden="true"></i>Previous update</a>{% else %}<span></span>{% endif %}
+    {% if update.newer %}<a class="btn btn-sm btn-outline-secondary" rel="next" href="/changes?view={{ update.view }}&amp;start={{ update.newer }}">Next update<i class="bi bi-chevron-right ms-1" aria-hidden="true"></i></a>{% endif %}
+</div>
+{% endmacro %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+    <h1 class="h2 mb-0"><i class="bi bi-clock-history me-2" aria-hidden="true"></i>Changes</h1>
+    <div class="btn-group btn-group-sm" role="group" aria-label="Period">
+        {% for v, label in [('daily', 'By day'), ('weekly', 'By week')] %}
+        <a class="btn btn-outline-primary{{ ' active' if update.view == v }}" href="/changes?view={{ v }}&amp;start={{ update.start }}"{% if update.view == v %} aria-current="true"{% endif %}>{{ label }}</a>
+        {% endfor %}
+    </div>
+</div>
+<p class="text-muted">Providers and models added and removed. Get this by email, daily or weekly, from your <a href="/account/security#digest">Account page</a>.</p>
+
+{{ pager() }}
+<h2 class="h4 mt-3 mb-1">{{ update.label }}{% if update.in_progress %} <span class="badge text-bg-secondary fs-6">so far</span>{% endif %}</h2>
+<p>{{ update.headline | capitalize }}</p>
+
+{% for p in update.providers %}
+<div class="card mb-3">
+    <div class="card-body">
+        <h3 class="h5 mb-0 text-break">{{ p.name }}
+            {% if p.status == 'added' %}<span class="badge text-bg-success">new provider</span>
+            {% elif p.status == 'removed' %}<span class="badge text-bg-danger">provider removed</span>{% endif %}
+        </h3>
+        {% if p.previous_name %}<div class="text-muted">was {{ p.previous_name }}</div>{% endif %}
+        {{ models(p.models_added, 'added', 'plus-circle', 'success') }}
+        {{ models(p.models_removed, 'removed', 'dash-circle', 'danger') }}
+    </div>
+</div>
+{% endfor %}
+{% if update.providers | length > 3 %}{{ pager() }}{% endif %}
+{% endblock %}

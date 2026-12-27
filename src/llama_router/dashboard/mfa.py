@@ -36,6 +36,7 @@ from webauthn.helpers.structs import (
 from ..config import settings
 from . import deps
 from .auth_core import AUTH_COOKIE, _cookie_secure, _set_session_cookie, unsign_session
+from .digest_prefs import digest_ctx
 from .mfa_store import FLOW_TTL, Credential, Flow, LocalAccount, MfaStore, digest
 from .pages import dash_page_ctx, templates
 
@@ -209,6 +210,7 @@ async def security_page(request: Request) -> Response:
                     "credentials": credentials,
                     "webauthn_configured": bool(settings.dashboard_webauthn_origin),
                     "mfa_required": settings.dashboard_require_second_factor,
+                    **await digest_ctx(user.id),
                 },
             ),
         )

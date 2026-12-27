@@ -16,6 +16,7 @@ from .alerts import LagWatch, alerts, periodic_checks
 from .api import deps as api_deps
 from .api.app import app as api_app
 from .auto_benchmark import AutoBenchmarker
+from .catalog_digest import CatalogDigest
 from .config import settings
 from .dashboard import deps as dash_deps
 from .dashboard.app import app as dash_app
@@ -206,6 +207,8 @@ async def _serve(db: Database) -> int:
     await auto_bench.start()
     idle_sweep = IdleSweep(db)
     idle_sweep.start()
+    catalog_digest = CatalogDigest(db)
+    catalog_digest.start()
     lag_watch = LagWatch()
     alerts.start_checks(lambda: periodic_checks(db, LOOP_LAG, lag_watch))
 
@@ -280,6 +283,7 @@ async def _serve(db: Database) -> int:
         await worker_link.stop()
         await auto_bench.stop()
         await idle_sweep.stop()
+        await catalog_digest.stop()
         await alerts.stop()
         await rt.stop()
         await pm.worker_hub.close_all()

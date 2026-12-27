@@ -54,6 +54,7 @@ Everything lives in the `llama_router` package under `src/`:
 - **Model Fallbacks** — Configure cascading fallback models so requests are transparently rerouted when a model is unavailable
 - **API Key Routing Policies** — Per-key balanced/latency/throughput/chaos routing, fallback control, and optional model-to-provider pinning
 - **Hub and Worker Links** — Member routers dial out to a hub over one WebSocket and serve its jobs, with no inbound ports or VPN
+- **Change Digests** — A Changes page lists providers and models added and removed, by day or week, and each user can have it emailed daily or weekly ([setup](docs/configuration.md#email-digests))
 
 ## Routing
 

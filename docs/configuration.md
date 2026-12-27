@@ -95,6 +95,36 @@ SQLite is the default and fits a single router. To move to PostgreSQL, see
 | `DECISION_MAX_STATE_CHARS` | `32000` | Longest decision request state, in characters |
 | `DECISION_MAX_CONCURRENCY` | `4` | Questions of one decision request asked of the backend at once |
 
+## Email digests
+
+The router records providers and models that are added, removed or renamed,
+checking every 5 minutes, and shows them a day or a week at a time on the
+dashboard's **Changes** page. Each user can also have them emailed daily or
+weekly (or never, the default) from their **Account** page. Emails need an
+SMTP server:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SMTP_HOST` | *(empty)* | Mail server; empty turns email off |
+| `SMTP_PORT` | `587` | Its port |
+| `SMTP_SECURITY` | `starttls` | `starttls` (usually port 587), `tls` (usually 465) or `none`. With `none`, the password and emails cross the network unencrypted |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | *(empty)* | Credentials; no username: no sign-in |
+| `SMTP_FROM` | *(empty)* | Sender, `address` or `Name <address>`. Required with `SMTP_HOST` |
+| `DASHBOARD_URL` | *(empty)* | External dashboard URL for links in emails, e.g. `https://llm.example.org`. Empty uses `OIDC_REDIRECT_BASE_URL`, else `DASHBOARD_WEBAUTHN_ORIGIN`, else no links |
+| `DIGEST_HOUR` | `8` | Hour of the day (0 to 23, in the server's time zone, `TZ`) from which digests go out |
+| `CATALOG_CHANGES_RETENTION_DAYS` | `365` | Delete recorded changes older than this; `0` keeps them forever |
+
+- A daily digest covers up to the end of the day before; a weekly one is sent
+  on Monday and covers up to Sunday. Nothing changed: no email.
+- A digest starts where the user's last one ended, so one missed while the
+  router or mail server was down is made up by the next. A failed email is
+  logged and tried again after an hour.
+- A provider going offline is not listed: it keeps its models. Use the
+  `provider_offline` alert for that.
+- The first check after installing or upgrading only notes what is there.
+- Single sign-on accounts use the address from the identity provider unless
+  the user enters another.
+
 ## Request limits
 
 Limits on what one client can make the router do. For sizes and counts, `0`

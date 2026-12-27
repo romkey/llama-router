@@ -69,9 +69,71 @@
     {% include "recovery_codes.html" %}
     {% endif %}
     {% endif %}
+    {% if digest %}
+    <div class="card mb-4" id="digest">
+        <div class="card-header"><h2 class="h5 mb-0">Email about provider and model changes</h2></div>
+        <div class="card-body">
+            {% if not digest.available %}
+            <div class="alert alert-info">Email is not set up on this router, so nothing is sent yet. An administrator can set it up with LLAMA_ROUTER_SMTP_HOST. You can always see changes on the <a href="/changes">Changes page</a>.</div>
+            {% endif %}
+            <form id="digest-form">
+                <div id="digest-result" class="alert" role="status" hidden></div>
+                <div class="mb-3">
+                    <label for="digest-frequency" class="form-label">How often</label>
+                    <select id="digest-frequency" class="form-select" aria-describedby="digest-help">
+                        {% for value, label in [('none', 'Never'), ('daily', 'Daily'), ('weekly', 'Weekly, on Mondays')] %}
+                        <option value="{{ value }}"{% if digest.frequency == value %} selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    <div id="digest-help" class="form-text">Sent after {{ digest.hour }} router time, only when something changed. See past updates on the <a href="/changes">Changes page</a>.</div>
+                </div>
+                <div class="mb-3">
+                    <label for="digest-email" class="form-label">Email address</label>
+                    <input type="email" id="digest-email" class="form-control" maxlength="254" autocomplete="email" value="{{ digest.email }}">
+                </div>
+                <button type="submit" class="btn btn-primary" id="digest-submit">Save</button>
+            </form>
+        </div>
+    </div>
+    {% endif %}
 </div></div>
 {% endblock %}
-{% block scripts %}{% if not dash_user.is_sso %}{% include "webauthn_script.html" %}
+{% block scripts %}{% if digest %}
+<script>
+(() => {
+    const form = document.getElementById("digest-form");
+    const result = document.getElementById("digest-result");
+    const frequency = document.getElementById("digest-frequency");
+    const email = document.getElementById("digest-email");
+    const button = document.getElementById("digest-submit");
+    const sync = () => { email.required = frequency.value !== "none"; };
+    frequency.addEventListener("change", sync);
+    sync();
+    form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        button.disabled = true;
+        let ok = true, text = "Saved.";
+        try {
+            const resp = await fetch("/account/digest", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ frequency: frequency.value, email: email.value }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+        } catch (err) {
+            ok = false;
+            text = err.message;
+        } finally {
+            button.disabled = false;
+        }
+        result.className = "alert " + (ok ? "alert-success" : "alert-danger");
+        result.textContent = text;
+        result.hidden = false;
+    });
+})();
+</script>
+{% endif %}{% if not dash_user.is_sso %}{% include "webauthn_script.html" %}
 <script>
 (() => {
     const form = document.getElementById("password-form");
