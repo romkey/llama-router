@@ -171,7 +171,7 @@ See [Hugging Face archive](../README.md#hugging-face-archive) in the README.
 | `HF_ARCHIVE_HOST` | `127.0.0.1` | Bind address. The archive has no sign-in: set `0.0.0.0` only on a trusted network |
 | `HF_ARCHIVE_PORT` | `9210` | Port |
 | `HF_ARCHIVE_UPSTREAM` | *(empty)* | Where models come from. Empty: the router's `HF_ENDPOINT`, else `https://huggingface.co` |
-| `HF_ARCHIVE_TOKEN` | *(empty)* | Hugging Face token for clients that send none. **Everyone who can reach the archive can then download whatever this token can.** The router's own `HF_TOKEN` is not used for this |
+| `HF_ARCHIVE_TOKEN` | *(empty)* | Hugging Face token for clients that send none. **Everyone who can reach the archive can then download whatever this token can.** The router's own `HF_TOKEN` is not used for this, only when an administrator archives a whole model from the dashboard |
 | `HF_ARCHIVE_REVALIDATE_SECONDS` | `60` | How long an answer about which commit a branch points at is relied on |
 | `HF_ARCHIVE_MIN_FREE_BYTES` | `10737418240` | Free space to leave on the disk. A file that would leave less is passed on without being archived; nothing is ever deleted to make room |
 

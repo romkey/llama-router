@@ -7,9 +7,17 @@ import os
 from ..config import settings
 from .archive import Archive
 from .hub import HubClient
+from .keeper import Keeper
 from .store import ArchiveStore
 
 DEFAULT_UPSTREAM = "https://huggingface.co"
+
+
+def keeper_from_settings(archive: Archive) -> Keeper:
+    # Whole models are archived for an administrator, so the router's own
+    # token may be used; clients' requests never get it.
+    token = settings.hf_archive_token.strip() or os.environ.get("HF_TOKEN", "").strip()
+    return Keeper(archive, token=token)
 
 
 def archive_from_settings() -> Archive:

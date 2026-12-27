@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -48,7 +49,7 @@ class Archive:
         self.hub = hub
         self._own_token = token or None
         self._revalidate = revalidate_seconds
-        self._min_free = min_free_bytes
+        self.min_free_bytes = min_free_bytes
         self._clock = clock
         self._downloads: dict[str, Download] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -59,6 +60,8 @@ class Archive:
         # (repo, commit, path, token) -> expires, for files the Hub would send
         self._readable: dict[tuple[str, str, str, str | None], float] = {}
         self._corrupt: dict[str, float] = {}  # oid -> expires
+        self.deleting: set[str] = set()  # models no download may start for
+        self.deletions: Counter[str] = Counter()  # of each model, so far
         self._running: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
     async def start(self) -> None:
@@ -70,6 +73,13 @@ class Archive:
             task.cancel()
         await asyncio.gather(*list(self._tasks), return_exceptions=True)
         await self.hub.close()
+
+    def forget_answers(self) -> None:
+        """Ask the Hub again, after the archive's contents changed."""
+        self._resolved.clear()
+
+    def downloading(self, repo: str) -> bool:
+        return any(p[0] == repo for d in self._downloads.values() for p in d.places)
 
     def token_for(self, client_token: str | None) -> str | None:
         """The client's own token, else the archive's."""
@@ -132,6 +142,12 @@ class Archive:
         if is_commit(revision):
             snap = await asyncio.to_thread(self.store.snapshot, repo, revision)
             return snap or await self._record(repo, revision, token)
+
+        pinned = await asyncio.to_thread(self.store.pin, repo, revision)
+        if pinned is not None:
+            snap = await asyncio.to_thread(self.store.snapshot, repo, pinned)
+            if snap is not None:
+                return snap
 
         key = (repo, revision, token)
         known = self._resolved.get(key)
@@ -276,13 +292,7 @@ class Archive:
         """Whether the file is in the archive. Lists it under this commit too:
         it may have arrived with another one."""
 
-        def look() -> bool:
-            if not self.store.has_blob(entry):
-                return False
-            self.store.link(snap.repo, snap.commit, entry)
-            return True
-
-        return await asyncio.to_thread(look)
+        return await asyncio.to_thread(self.store.link, snap.repo, snap.commit, entry)
 
     async def fallback(
         self, repo: str, revision: str, path: str
@@ -293,6 +303,8 @@ class Archive:
             return None  # an exact version was asked for
 
         def find() -> tuple[Snapshot, Entry] | None:
+            if self.store.pin(repo, revision) is not None:
+                return None  # and so is this version
             for commit in self.store.ref_history(repo, revision):
                 snap = self.store.snapshot(repo, commit)
                 entry = snap.files.get(path) if snap else None
@@ -339,13 +351,26 @@ class Archive:
         # Counted after the wait: download() goes on to register its file
         # without another one, so files asked for together see each other.
         pending = sum(d.remaining for d in self._downloads.values())
-        return free - pending - entry.size >= self._min_free
+        return free - pending - entry.size >= self.min_free_bytes
 
     async def download(
         self, snap: Snapshot, entry: Entry, client_token: str | None
     ) -> Download | None:
         """A running download of the file, or None if there is no room for it.
         Raises HubError if the Hub refuses."""
+        deletions = self.deletions[snap.repo]
+
+        def check_kept() -> None:
+            """A deletion must not be followed by files of the old version."""
+            if (
+                snap.repo in self.deleting
+                or self.deletions[snap.repo] != deletions
+                or not recorded
+            ):
+                raise HubError(503, "This model was just deleted from the archive")
+
+        recorded = await asyncio.to_thread(self.store.recorded, snap.repo, snap.commit)
+        check_kept()
         token = self.token_for(client_token)
         while True:
             running = self._downloads.get(entry.oid)
@@ -358,6 +383,7 @@ class Archive:
                 if self._downloads.get(entry.oid) is running:
                     self._downloads.pop(entry.oid)
                 continue
+            check_kept()
             running.places.append((snap.repo, snap.commit, entry))
             return running
         if not await self.has_room(entry):
@@ -368,6 +394,7 @@ class Archive:
                 entry.size,
             )
             return None
+        check_kept()
         if entry.oid in self._downloads:  # started while we looked at the disk
             return await self.download(snap, entry, client_token)
         started = Download(self.store, self.hub, snap.repo, snap.commit, entry, token)

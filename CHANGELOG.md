@@ -15,6 +15,10 @@ described in their git tags and GitHub Releases.
   Hugging Face is down. It never evicts anything. It listens on `127.0.0.1`
   until `LLAMA_ROUTER_HF_ARCHIVE_HOST` opens it to your network; anyone who
   can reach it can read everything in it. See the README.
+- **Archive page** (Tools menu): what the Hugging Face archive holds, how
+  complete each version is, whether Hugging Face still offers it, and warnings
+  about vanished or damaged files and a filling disk. Administrators can
+  archive whole models, pin `main` to an earlier version, and delete.
 - **Your own workers**: users who are not administrators can connect their
   llama-router to a hub on the new My workers page (`/my-workers`). Its
   providers and models are theirs alone: only their API keys and chats can use

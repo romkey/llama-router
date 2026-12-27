@@ -42,8 +42,9 @@
 {% endcall %}
 {% endif %}
 {# Tools #}
-{% call menu('Tools', 'tools', request.url.path in ('/decisions', '/chat', '/changes')) %}
+{% call menu('Tools', 'tools', request.url.path in ('/decisions', '/chat', '/changes', '/archive')) %}
 {% if dash_user %}{{ page_link('/decisions', 'Decisions', 'signpost-split', menu=true) }}{% endif %}
 {{ page_link('/chat', 'Chat', 'chat-dots', menu=true) }}
 {{ page_link('/changes', 'Changes', 'clock-history', menu=true) }}
+{{ page_link('/archive', 'Archive', 'archive', menu=true) }}
 {% endcall %}

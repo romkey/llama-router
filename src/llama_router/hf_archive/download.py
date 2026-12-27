@@ -92,6 +92,13 @@ class Download:
         if self.error is not None and not self._started:
             raise self.error
 
+    async def wait_finished(self) -> None:
+        """Until the file is stored; raises why it was not."""
+        while not self.finished:
+            await self._tick.wait()
+        if self.error is not None:
+            raise self.error
+
     # --- writing ------------------------------------------------------------
 
     async def run(self) -> None:

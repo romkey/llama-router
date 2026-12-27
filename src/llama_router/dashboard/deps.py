@@ -15,11 +15,13 @@ from ..worker_link.worker import WorkerLinkManager
 
 if TYPE_CHECKING:
     from ..auto_benchmark import AutoBenchmarker
+    from ..hf_archive.keeper import Keeper
 
 _db: Database | None = None
 _pm: ProviderManager | None = None
 _worker_link: WorkerLinkManager | None = None
 _auto_benchmark: AutoBenchmarker | None = None
+_hf_archive: Keeper | None = None
 _dashboard_session_secret_cache: str | None = None
 
 
@@ -37,6 +39,16 @@ def init_worker_link(manager: WorkerLinkManager) -> None:
 def init_auto_benchmark(manager: AutoBenchmarker) -> None:
     global _auto_benchmark
     _auto_benchmark = manager
+
+
+def init_hf_archive(keeper: Keeper | None) -> None:
+    global _hf_archive
+    _hf_archive = keeper
+
+
+def hf_archive_if_running() -> Keeper | None:
+    """The Hugging Face archive, or None when it is off."""
+    return _hf_archive
 
 
 def get_auto_benchmark() -> AutoBenchmarker:
