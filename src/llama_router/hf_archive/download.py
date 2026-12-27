@@ -11,7 +11,7 @@ import asyncio
 import errno
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -98,6 +98,12 @@ class Download:
             await self._tick.wait()
         if self.error is not None:
             raise self.error
+
+    async def watch(self, on_bytes: Callable[[int], None]) -> None:
+        """Report the bytes stored so far, whenever there are more."""
+        while not self.finished:
+            on_bytes(self.written)
+            await self._tick.wait()
 
     # --- writing ------------------------------------------------------------
 

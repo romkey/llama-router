@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from .archive import Archive
 from .hub import HubError
-from .store import NotArchivedError, Snapshot, is_commit
+from .store import Entry, NotArchivedError, Snapshot, is_commit
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +25,10 @@ CHECK_EVERY_SECONDS = 24 * 3600.0
 # Every blob is read back and compared with its hash about this often.
 RECHECK_AFTER_SECONDS = 30 * 24 * 3600.0
 FIRST_CHECK_SECONDS = 300.0
+
+
+class NoRoomError(RuntimeError):
+    """The disk is too full to archive a file."""
 
 
 class BusyError(RuntimeError):
@@ -97,6 +104,7 @@ class Keeper:
                     logger.exception("Checking %s in the archive failed", repo)
                 finally:
                     self._asking = None
+            await asyncio.to_thread(self.store.retry_repairs)
             before = time.time() - (0 if everything else RECHECK_AFTER_SECONDS)
             for oid in await asyncio.to_thread(self.store.blobs_to_check, before):
                 try:
@@ -172,12 +180,7 @@ class Keeper:
             job.files, job.bytes = len(files), sum(e.size for e in files)
             for entry in files:
                 job.current = entry.path
-                if not await self.archive.archived(snap, entry):
-                    download = await self.archive.download(snap, entry, self._token)
-                    if download is None:
-                        raise HubError(507, "there is too little free disk space")
-                    await download.wait_finished()
-                    await self.archive.archived(snap, entry)
+                await self._fetch(snap, entry)
                 job.files_done += 1
                 job.bytes_done += entry.size
             job.status = "done"
@@ -188,6 +191,71 @@ class Keeper:
             logger.warning("Archiving all of %s failed: %s", job.repo, exc)
         finally:
             job.current = ""
+
+    async def _fetch(
+        self,
+        snap: Snapshot,
+        entry: Entry,
+        on_bytes: Callable[[int], None] | None = None,
+    ) -> None:
+        """Archive one file unless it is archived already."""
+        if await self.archive.archived(snap, entry):
+            return
+        download = await self.archive.download(snap, entry, self._token)
+        if download is None:
+            raise NoRoomError("there is too little free disk space")
+        watcher = asyncio.create_task(download.watch(on_bytes)) if on_bytes else None
+        try:
+            await download.wait_finished()
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+        if not await self.archive.archived(snap, entry):
+            raise HubError(502, f"{entry.path} was removed from the archive")
+
+    # --- the router's own downloads -----------------------------------------
+
+    async def select(
+        self, repo: str, pattern: str, revision: str | None
+    ) -> tuple[Snapshot, list[Entry]]:
+        """The files of a version that match a pattern, as ``hf download
+        --include`` would choose them."""
+        snap = await self.archive.resolve(repo, revision or "main", self._token)
+        if pattern.endswith("/"):
+            pattern += "*"
+        return snap, [
+            entry
+            for path, entry in sorted(snap.files.items())
+            if fnmatch.fnmatchcase(path, pattern)
+        ]
+
+    async def copy_out(
+        self,
+        snap: Snapshot,
+        entries: list[Entry],
+        target: Path,
+        on_percent: Callable[[int], None],
+    ) -> list[Path]:
+        """Archive the files and put them under *target*, without using the
+        disk space twice where the file system allows."""
+        total = sum(e.size for e in entries) or 1
+        done = 0
+        paths = []
+        for entry in entries:
+            before = done
+            await self._fetch(
+                snap,
+                entry,
+                lambda n, before=before: on_percent(  # type: ignore[misc]
+                    (before + n) * 100 // total
+                ),
+            )
+            done += entry.size
+            on_percent(done * 100 // total)
+            path = target / entry.path
+            await asyncio.to_thread(self.store.export, entry, path)
+            paths.append(path)
+        return paths
 
     # --- changes ------------------------------------------------------------
 
@@ -291,4 +359,4 @@ class Keeper:
         return sorted(earlier - newest.files.keys())
 
 
-__all__ = ["BusyError", "Job", "Keeper", "NotArchivedError"]
+__all__ = ["BusyError", "Job", "Keeper", "NoRoomError", "NotArchivedError"]

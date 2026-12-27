@@ -50,6 +50,10 @@ described in their git tags and GitHub Releases.
 
 ### Changed
 
+- The Models tab's Hugging Face downloads go through the archive, and
+  `LLAMA_ROUTER_HF_MODELS_DIR` gets hard links to it, so there is one copy on
+  disk. Models downloaded with the router's `HF_TOKEN` can therefore be read by
+  everyone who can reach the archive.
 - `POST /api/pull` on the dashboard port needs a `provider_id`; without one it
   used to pull to every Ollama provider.
 - An Ollama provider's page suggests only models that other Ollama providers

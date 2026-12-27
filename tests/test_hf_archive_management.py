@@ -15,7 +15,9 @@ from typing import Any
 import httpx
 import pytest
 
+from llama_router import hf_download
 from llama_router.background import drain
+from llama_router.config import settings
 from llama_router.dashboard import deps
 from llama_router.dashboard.auth_core import AUTH_COOKIE, hash_password, sign_session
 from llama_router.dashboard.middleware import invalidate_dashboard_user_count_cache
@@ -23,7 +25,7 @@ from llama_router.database import Database
 from llama_router.hf_archive import store as store_mod
 from llama_router.hf_archive.hub import HubError
 from llama_router.hf_archive.keeper import BusyError, Keeper
-from llama_router.hf_archive.store import NotArchivedError, hasher_for
+from llama_router.hf_archive.store import Entry, NotArchivedError, hasher_for
 from llama_router.provider_secrets import session_signing_key
 from tests.test_hf_archive import (
     BIG,
@@ -552,3 +554,165 @@ async def test_page_when_the_archive_is_off(dash_client: DashClient) -> None:
     assert "The archive is off" in page.text
     assert not re.search(r"<script>\s*\(function\(\) \{\s*const READ_ONLY", page.text)
     assert (await client.get("/api/archive")).status_code == 409
+
+
+# --- the router's own downloads ---------------------------------------------------
+
+
+@pytest.fixture
+def models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(settings, "hf_models_dir", str(tmp_path / "models"))
+
+    def no_hf() -> str:
+        raise hf_download.HfError("the hf command was used")
+
+    monkeypatch.setattr(hf_download, "hf_executable", no_hf)
+    return tmp_path / "models"
+
+
+async def test_router_downloads_go_through_the_archive(
+    rig: Rig, keeper: Keeper, models: Path
+) -> None:
+    assert await hf_download.plan(REPO, "*.gguf", None, keeper) == [
+        {"file": "q/big.gguf", "size": "10.2K"}
+    ]
+    said: list[str] = []
+    paths = await hf_download.download(REPO, "*.gguf", None, said.append, keeper)
+    assert paths == [models / "org__model/q/big.gguf"]
+    assert paths[0].read_bytes() == BIG
+    assert said[-1] == "downloading 100%"
+    # One copy on disk.
+    assert paths[0].samefile(rig.root / "blobs" / sha256(BIG))
+    # Repeating it, even with the Hub gone, changes nothing.
+    rig.hub.down = True
+    rig.later()
+    again = await hf_download.download(REPO, "*.gguf", None, None, keeper)
+    assert again == paths
+    assert list(paths[0].parent.iterdir()) == paths
+    assert (await rig.get(BIG_URL)).content == BIG
+    # Deleting the archived copy leaves the provider's file, and frees nothing.
+    await drain()
+    assert await keeper.remove(REPO, None) == 0
+    assert paths[0].read_bytes() == BIG
+
+
+async def test_repairing_a_damaged_file_repairs_the_providers_copy(
+    rig: Rig, keeper: Keeper, models: Path
+) -> None:
+    await hf_download.download(REPO, "*", None, None, keeper)
+    await drain()
+    ours = models / "org__model/q/big.gguf"
+    config = models / "org__model/config.json"
+    config.unlink()  # deleted by its owner: not brought back
+    for data in (BIG, CONFIG):
+        path = (
+            rig.root
+            / "blobs"
+            / next(
+                e.oid
+                for e in (await rig.archive.resolve(REPO, "main", None)).files.values()
+                if e.size == len(data)
+            )
+        )
+        path.write_bytes(bytes(len(data)))
+    assert ours.read_bytes() != BIG  # the same file
+    await keeper.check(everything=True)
+    assert (await rig.get(BIG_URL)).content == BIG
+    assert (await rig.get(CONFIG_URL)).content == CONFIG
+    await drain()
+    assert ours.read_bytes() == BIG
+    assert ours.samefile(rig.root / "blobs" / sha256(BIG))
+    assert not config.exists()
+
+
+async def test_failed_repair_is_tried_again_at_the_next_check(
+    rig: Rig, keeper: Keeper, models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (ours,) = await hf_download.download(REPO, "*.gguf", None, None, keeper)
+    await drain()
+    (rig.root / "blobs" / sha256(BIG)).write_bytes(bytes(len(BIG)))
+    await keeper.check(everything=True)
+
+    def refuse(*_args: object) -> None:
+        raise OSError("read-only file system")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(rig.archive.store, "export", refuse)
+        assert (await rig.get(BIG_URL)).content == BIG
+        await drain()
+    assert ours.read_bytes() != BIG
+    await keeper.check()
+    assert ours.read_bytes() == BIG
+
+
+async def test_download_replaces_an_older_file(
+    rig: Rig, keeper: Keeper, models: Path
+) -> None:
+    old = models / "org__model/config.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("old")
+    await hf_download.download(REPO, "config.json", C1, None, keeper)
+    assert old.read_bytes() == CONFIG
+
+
+async def test_download_copies_where_links_do_not_work(
+    rig: Rig, keeper: Keeper, models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(self: Path, target: Path) -> None:
+        raise OSError("cross-device link")
+
+    monkeypatch.setattr(Path, "hardlink_to", refuse)
+    (path,) = await hf_download.download(REPO, "*.gguf", None, None, keeper)
+    assert path.read_bytes() == BIG
+    assert not path.samefile(rig.root / "blobs" / sha256(BIG))
+
+
+def test_exporting_one_file_from_several_threads(rig: Rig, tmp_path: Path) -> None:
+    store = rig.archive.store
+    entry = Entry("m.gguf", sha256(BIG), len(BIG))
+    store.blob_path(entry.oid).write_bytes(BIG)
+    path = tmp_path / "out" / "m.gguf"
+
+    def export(_: int) -> None:
+        for _i in range(100):
+            store.export(entry, path)
+            path.unlink(missing_ok=True)
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(export, range(3)))
+    store.export(entry, path)
+    assert path.read_bytes() == store.blob_path(entry.oid).read_bytes() == BIG
+    assert list(path.parent.iterdir()) == [path]
+
+
+async def test_download_failures_are_explained(
+    rig: Rig, keeper: Keeper, models: Path
+) -> None:
+    with pytest.raises(hf_download.HfError, match="no files"):
+        await hf_download.download(REPO, "*.bin", None, None, keeper)
+    rig.hub.status = 404
+    with pytest.raises(hf_download.HfError, match="gone"):
+        await hf_download.plan(REPO, "*", C2, keeper)
+    rig.hub.status = None
+    # Without room in the archive the hf command takes over.
+    rig.archive.min_free_bytes = 1 << 62
+    with pytest.raises(hf_download.HfError, match="hf command was used"):
+        await hf_download.download(REPO, "*.gguf", None, None, keeper)
+    rig.archive.min_free_bytes = 0
+    rig.hub.corrupt = True
+    with pytest.raises(hf_download.HfError, match="hash"):
+        await hf_download.download(REPO, "*.gguf", None, None, keeper)
+
+
+async def test_pull_page_uses_the_archive(
+    rig: Rig, running: Keeper, models: Path, dash_client: DashClient
+) -> None:
+    client, db = dash_client
+    await sign_in(client, db, admin=True)
+    assert (await client.get("/api/hf/env")).json()["hf_available"]
+    listed = await client.post("/api/hf/files", json={"repo": REPO})
+    assert listed.json()["model_files"] == ["q/big.gguf"]
+    resp = await client.post("/api/hf/pull", json={"repo": REPO})
+    assert resp.status_code == 200
+    await drain()
+    assert (models / "org__model/q/big.gguf").read_bytes() == BIG

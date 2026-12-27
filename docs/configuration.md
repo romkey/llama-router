@@ -171,7 +171,7 @@ See [Hugging Face archive](../README.md#hugging-face-archive) in the README.
 | `HF_ARCHIVE_HOST` | `127.0.0.1` | Bind address. The archive has no sign-in: set `0.0.0.0` only on a trusted network |
 | `HF_ARCHIVE_PORT` | `9210` | Port |
 | `HF_ARCHIVE_UPSTREAM` | *(empty)* | Where models come from. Empty: the router's `HF_ENDPOINT`, else `https://huggingface.co` |
-| `HF_ARCHIVE_TOKEN` | *(empty)* | Hugging Face token for clients that send none. **Everyone who can reach the archive can then download whatever this token can.** The router's own `HF_TOKEN` is not used for this, only when an administrator archives a whole model from the dashboard |
+| `HF_ARCHIVE_TOKEN` | *(empty)* | Hugging Face token for clients that send none. **Everyone who can reach the archive can then download whatever this token can.** The router's own `HF_TOKEN` is not used for this, only for the router's own downloads and whole models archived from the dashboard |
 | `HF_ARCHIVE_REVALIDATE_SECONDS` | `60` | How long an answer about which commit a branch points at is relied on |
 | `HF_ARCHIVE_MIN_FREE_BYTES` | `10737418240` | Free space to leave on the disk. A file that would leave less is passed on without being archived; nothing is ever deleted to make room |
 
@@ -224,6 +224,11 @@ updates the key of the one it created before.
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `HF_MODELS_DIR` | `./hf_models` (Docker: `/app/data/hf_models`) | Where downloads are saved. Mount it into a llama.cpp server's `--models-dir` to share models |
+
+With the [archive](#hugging-face-archive) on, downloads go through it and this
+directory gets hard links to the archived files; keep both on one file system.
+Of the variables below, the archive uses the token, `HF_ENDPOINT`, the proxy
+variables and `SSL_CERT_FILE`.
 
 The `hf` CLI reads these unprefixed variables itself; the Models tab shows
 which are set. In Docker, `HF_HOME` defaults to `/app/data/hf`. Leave unused

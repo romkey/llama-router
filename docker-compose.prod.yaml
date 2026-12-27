@@ -22,6 +22,9 @@ services:
     ports:
       - "80:80"         # dashboard
       - "8080:8080"     # OpenAI-compatible API
+      # Hugging Face archive: also set LLAMA_ROUTER_HF_ARCHIVE_HOST=0.0.0.0. It has
+      # no sign-in, so only on a trusted network.
+      # - "9210:9210"
       - "11434:11434"   # Ollama API and worker links
     volumes:
       - llama-router-data:/app/data

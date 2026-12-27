@@ -7,6 +7,7 @@ Plain files, readable without the router or its database::
     incoming/<oid>.part                downloads in progress
     damaged/<oid>                      blobs that no longer match their hash
     checked.json                       when each blob last matched its hash
+    exports.json                       files elsewhere that are links to blobs
     models/<owner>/<name>/
         refs/<ref>.json                which commits a branch or tag has meant,
                                        and the one it is pinned to
@@ -29,17 +30,21 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
+
+logger = logging.getLogger(__name__)
 
 _SEGMENT = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,95})")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -363,12 +368,69 @@ class ArchiveStore:
         part.chmod(0o644)
         with self._links:
             part.replace(self.blob_path(oid))
+        self._repair_exports(oid)
 
     def discard_part(self, oid: str) -> None:
         self.part_path(oid).unlink(missing_ok=True)
 
     def free_bytes(self) -> int:
         return shutil.disk_usage(self.root).free
+
+    def export(self, entry: Entry, path: Path) -> None:
+        """Put an archived file at *path*, outside the archive: as a hard link,
+        which takes no more disk space, or else as a copy."""
+        blob = self.blob_path(entry.oid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            if path.samefile(blob):
+                return
+        self._note_export(entry.oid, path)
+        # A name of its own: two pulls of one model can get here together.
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            try:
+                tmp.hardlink_to(blob)
+            except OSError:  # another disk, or a file system without links
+                shutil.copyfile(blob, tmp)
+            tmp.replace(path)
+        finally:
+            # replace() does nothing when both are links to one file.
+            tmp.unlink(missing_ok=True)
+
+    def _note_export(self, oid: str, path: Path) -> None:
+        with self._links:
+            exports = self._read_json(self.root / "exports.json") or {}
+            places = exports.setdefault(oid, [])
+            if str(path.absolute()) not in places:
+                places.append(str(path.absolute()))
+                self._write_json(self.root / "exports.json", exports)
+
+    def retry_repairs(self) -> None:
+        """Repair what could not be when the good copy arrived, such as files
+        on a disk that was not mounted."""
+        folder = self.root / "damaged"
+        for damaged in list(folder.iterdir()) if folder.is_dir() else []:
+            if _OID.fullmatch(damaged.name) and self.blob_path(damaged.name).exists():
+                self._repair_exports(damaged.name)
+
+    def _repair_exports(self, oid: str) -> None:
+        """A blob found damaged is still what files linked to it hold. Give
+        them the good copy that has just arrived."""
+        damaged = self._under("damaged", oid)
+        if not damaged.exists():
+            return
+        exports = self._read_json(self.root / "exports.json") or {}
+        for place in exports.get(oid, []):
+            path = Path(place)
+            try:
+                if path.samefile(damaged):
+                    size = self.blob_path(oid).stat().st_size
+                    self.export(Entry(path.name, oid, size), path)
+                    logger.info("Replaced the damaged file %s", path)
+            except FileNotFoundError:
+                continue  # deleted since
+            except OSError as exc:
+                logger.error("The damaged file %s was not replaced: %s", path, exc)
 
     # --- what is here -------------------------------------------------------
 
@@ -437,9 +499,10 @@ class ArchiveStore:
             for name in mine - self._needed_blobs():
                 blob = self.blob_path(name)
                 with contextlib.suppress(FileNotFoundError):
-                    size = blob.stat().st_size
+                    stat = blob.stat()
                     blob.unlink()
-                    freed += size
+                    # Another link to it (see export) still holds the space.
+                    freed += stat.st_size if stat.st_nlink == 1 else 0
             return freed
 
     def _forget_commit(self, repo: str, commit: str) -> None:
