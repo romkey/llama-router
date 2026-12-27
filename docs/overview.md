@@ -36,6 +36,8 @@ optionally Sentry, an OpenID Connect provider and an SMTP server.
 - `src/llama_router/model_listing.py`, `dashboard/model_groups.py`: model groups in listings and their API.
   `dashboard/my_groups.py`, `repositories/user_groups.py`: private groups users define for their own keys (and may share for others to opt in to),
   compiled into the routing table under `routing_table.user_group_key` and found by `RoutingTable.resolve`.
+- `src/llama_router/dashboard/my_workers.py`, `worker_notices.py`: workers users register for themselves, and the email
+  to administrators about them. `Provider.visible_to` says who may use a provider; `RoutingTable.view` is one user's table.
 - `src/llama_router/dashboard/mfa.py`, `mfa_store.py`: local WebAuthn, enforced enrollment, recovery.
 - `src/llama_router/dashboard/management_keys.py`: privilege-scoped management keys for the dashboard API.
 - `src/llama_router/dashboard/chat.py`, `templates/chat.html`: Chat tab for trying a model, group or alias on a provider, or on any provider the router picks. Chat replies stream from `/api/chat/stream`; images use `/api/chat/send`.

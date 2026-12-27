@@ -17,7 +17,7 @@ from fastapi.responses import (
 
 from ...background import spawn
 from .. import deps
-from ..pages import _provider_url, _same_origin_referer_path
+from ..pages import _hidden_provider_ids, _provider_url, _same_origin_referer_path
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -160,9 +160,13 @@ async def delete_all_benchmarks():
 
 
 @router.get("/api/auto-benchmark")
-async def api_auto_benchmark_status():
+async def api_auto_benchmark_status(request: Request):
     """Idle auto-benchmark settings, what is running, what is due, recent results."""
-    return JSONResponse(jsonable_encoder(await deps.get_auto_benchmark().status()))
+    status = await deps.get_auto_benchmark().status()
+    hidden = await _hidden_provider_ids(request)
+    for part in ("running", "next", "recent"):
+        status[part] = [j for j in status[part] if j["provider_id"] not in hidden]
+    return JSONResponse(jsonable_encoder(status))
 
 
 @router.post("/api/auto-benchmark")
@@ -212,6 +216,8 @@ async def api_fill_missing_benchmarks():
     for info in infos:
         provider = info.provider
         if provider.id is None or not provider.auto_benchmarks:
+            continue
+        if provider.private_to_user_id is not None:
             continue
         api = provider.protocol.value
         runs: list[tuple[str, str]] = [

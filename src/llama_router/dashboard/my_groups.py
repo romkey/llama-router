@@ -45,9 +45,11 @@ router = APIRouter()
 MAX_MEMBERS = 50
 
 
-def _table() -> RoutingTable | None:
+def _table(user_id: int) -> RoutingTable | None:
+    """The routing table as *user_id* sees it."""
     rt = deps.get_pm().router
-    return rt.table if rt is not None else None
+    table = rt.table if rt is not None else None
+    return table.view(user_id) if table is not None else None
 
 
 def _member_rows(
@@ -55,7 +57,8 @@ def _member_rows(
 ) -> list[dict[str, Any]]:
     rows = []
     for m in group.members:
-        provider = None if m.provider_id is None else providers.get(m.provider_id)
+        # "?": deleted, or private to another user.
+        provider = None if m.provider_id is None else providers.get(m.provider_id, "?")
         rows.append(
             {
                 "model_name": m.model_name,
@@ -153,7 +156,7 @@ def _description(body: dict[str, Any], current: str | None = None) -> str | None
 
 
 async def _members(
-    db: Database, raw: Any, *, own_names: set[str]
+    db: Database, raw: Any, *, owner: int, own_names: set[str]
 ) -> list[tuple[str, int | None]]:
     """Members from a request body: [{model_name, provider_id?}].
 
@@ -193,7 +196,9 @@ async def _members(
                 ) from exc
             if provider_ids is None:
                 provider_ids = {
-                    p.id for p in await db.list_providers() if p.id is not None
+                    p.id
+                    for p in await db.list_providers()
+                    if p.id is not None and p.visible_to(owner)
                 }
             if pid not in provider_ids:
                 raise HTTPException(status_code=404, detail="provider not found")
@@ -238,14 +243,14 @@ async def list_my_groups(request: Request) -> JSONResponse:
     and the model names they can add."""
     owner = _owner_id(request)
     db = deps.get_db()
-    served = await _served_names(db)
-    providers = await _provider_names(db)
+    served = await _served_names(db, owner)
+    providers = await _provider_names(db, owner)
     opted_in: dict[int, int] = {}
     for _user, gid in await db.list_user_model_group_subscriptions():
         opted_in[gid] = opted_in.get(gid, 0) + 1
     rows = _rows(
         await db.list_user_model_groups(owner),
-        _table(),
+        _table(owner),
         providers,
         served,
         owner,
@@ -284,7 +289,9 @@ async def create_my_group(request: Request) -> JSONResponse:
             status_code=409,
             detail=f"You already have {limit} model groups; delete one to add another",
         )
-    members = await _members(db, body.get("members") or [], own_names=own_names)
+    members = await _members(
+        db, body.get("members") or [], owner=owner, own_names=own_names
+    )
     shared = _shared(body)
     group = await db.create_user_model_group(
         owner, name, _description(body), members, shared=shared
@@ -312,7 +319,7 @@ async def update_my_group(group_id: int, request: Request) -> JSONResponse:
     if name in others:
         raise HTTPException(status_code=409, detail=f"you already have a group {name}")
     members = (
-        await _members(db, body["members"], own_names=others)
+        await _members(db, body["members"], owner=owner, own_names=others)
         if "members" in body
         else None
     )
@@ -371,9 +378,9 @@ async def list_shared_groups(request: Request) -> JSONResponse:
         if gid in shared:
             winners.setdefault(shared[gid].name, gid)
     owners = _owner_names(await db.list_dashboard_users())
-    table = _table()
-    served = await _served_names(db)
-    providers = await _provider_names(db)
+    table = _table(user)
+    served = await _served_names(db, user)
+    providers = await _provider_names(db, user)
     rows = []
     for gid, g in sorted(
         shared.items(),

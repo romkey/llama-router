@@ -13,10 +13,13 @@ from .base import Repository, _utc_datetime
 
 class CatalogRepository(Repository):
     async def current_catalog(self) -> Snapshot:
-        """Every provider and its models now, in one consistent query."""
+        """Every provider everyone may use, and its models, now, in one
+        consistent query. A user's private worker is nobody else's news; it is
+        added to the catalog when it is shared."""
         rows = await self._select_all(
             "SELECT p.id, p.name, p.created_at, pm.name AS model "
             "FROM providers p LEFT JOIN provider_models pm ON pm.provider_id = p.id "
+            "WHERE p.private_to_user_id IS NULL "
             "ORDER BY p.id, pm.name"
         )
         out: Snapshot = {}

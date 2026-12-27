@@ -6,6 +6,9 @@ the end of the day before, weekly ones go on Mondays and cover up to Sunday.
 A digest starts where the user's last one ended (``digest_sent_through``), so
 one missed while the router or the mail server was down is made up by the
 next. With nothing changed no email is sent.
+
+The same task sends administrators the emails about users' workers
+(``worker_notices``).
 """
 
 from __future__ import annotations
@@ -107,7 +110,11 @@ class CatalogDigest:
     """The background task: records changes, then sends the digests due."""
 
     def __init__(self, db: Database) -> None:
+        # Imported here: worker_notices uses this module's helpers.
+        from .worker_notices import WorkerNotices
+
         self._db = db
+        self._notices = WorkerNotices(db)
         self._task: asyncio.Task[None] | None = None
         self._retry_at: dict[int, float] = {}
         self.clock: Callable[[], float] = time.monotonic
@@ -124,6 +131,10 @@ class CatalogDigest:
                 await self.send_due()
             except Exception:
                 logger.exception("Catalog change check failed")
+            try:
+                await self._notices.send_pending()
+            except Exception:
+                logger.exception("Email about new workers failed")
             await asyncio.sleep(INTERVAL_S)
 
     async def stop(self) -> None:

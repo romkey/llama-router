@@ -744,7 +744,11 @@ class WorkerLinkManager:
         if self._pm is not None:
             providers = self._pm.hub_offers(providers)
         else:
-            providers = [prov for prov in providers if prov.hub_shared]
+            providers = [
+                prov
+                for prov in providers
+                if prov.hub_shared and prov.private_to_user_id is None
+            ]
         return [
             {"id": prov.id, "name": prov.name, "locality": prov.locality}
             for prov in providers

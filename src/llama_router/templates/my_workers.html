@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% block title %}My workers - llama-router{% endblock %}
+
+{% block content %}
+<h1 class="h2 mb-3"><i class="bi bi-diagram-3 me-2" aria-hidden="true"></i>My workers</h1>
+
+{% if not dash_user %}
+<div class="alert alert-info">Sign in to register a worker of your own.</div>
+{% else %}
+<p class="text-muted">
+    A worker is another llama-router, such as one on your own computer, that connects to this one and serves its models here.
+    Your workers are private: only requests made with your API keys, and your chats, can use their providers and models, and other users don't see them.
+    You can offer one to everyone; {% if dash_user.is_admin %}as an administrator, your offer needs no approval{% else %}it stays private until an administrator approves{% endif %}.
+</p>
+{% if not worker_hub_enabled %}
+<div class="alert alert-warning">This router does not accept workers right now. An administrator can turn that on with <code>LLAMA_ROUTER_WORKER_HUB_ENABLED</code>.</div>
+{% endif %}
+
+<div id="worker-message" class="alert" role="status" hidden></div>
+<div id="token-reveal" class="alert alert-success" role="status" hidden>
+    <div class="mb-2"><strong>Token for <span id="token-name"></span>.</strong> Copy it now; it is not shown again. On the worker, paste the hub URL and token into its Workers tab, or set these environment variables:</div>
+    <div class="input-group input-group-sm">
+        <textarea class="form-control font-monospace small" id="token-env" rows="2" readonly aria-label="Worker settings"></textarea>
+        <button type="button" class="btn btn-outline-secondary" id="token-copy" title="Copy" aria-label="Copy"><i class="bi bi-clipboard" aria-hidden="true"></i></button>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-4">
+        <div class="card">
+            <div class="card-header"><h2 class="h5 mb-0">Register a worker</h2></div>
+            <div class="card-body">
+                <form id="worker-form">
+                    <div class="mb-2">
+                        <label for="worker-name" class="form-label small text-muted mb-1">Name</label>
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text">{{ dash_user.username }}/</span>
+                            <input id="worker-name" type="text" minlength="2" maxlength="62" required class="form-control" placeholder="e.g. desktop" autocomplete="off">
+                        </div>
+                    </div>
+                    <div class="mb-2">
+                        <label for="worker-expiry" class="form-label small text-muted mb-1">Token expires after (days)</label>
+                        <input id="worker-expiry" type="number" min="1" max="3650" class="form-control form-control-sm" placeholder="never">
+                    </div>
+                    <div class="form-check mb-3">
+                        <input class="form-check-input" type="checkbox" id="worker-shared" aria-describedby="worker-shared-help">
+                        <label class="form-check-label small" for="worker-shared">Offer it to everyone</label>
+                        <div class="form-text" id="worker-shared-help">Everyone's requests may then run on it, and it sees their prompts. This covers every provider the worker shares, now or later. You can take it back at any time.</div>
+                    </div>
+                    <button type="submit" class="btn btn-sm btn-primary" id="worker-save"><i class="bi bi-plus-lg me-1" aria-hidden="true"></i>Create worker token</button>
+                    {% if max_workers %}<div class="form-text">At most {{ max_workers }} workers.</div>{% endif %}
+                </form>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-8">
+        <div class="card">
+            <div class="card-header"><h2 class="h5 mb-0">Your workers</h2></div>
+            <div class="card-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr><th>Name</th><th>Status</th><th>Models</th><th>Used by</th><th><span class="visually-hidden">Actions</span></th></tr>
+                        </thead>
+                        <tbody id="workers-body">
+                            <tr><td colspan="5" class="text-muted">Loading…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if dash_user %}
+<script>
+function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+        return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+}
+
+function send(method, url, body) {
+    return fetch(url, {
+        method: method,
+        headers: {'Content-Type': 'application/json'},
+        body: body ? JSON.stringify(body) : undefined
+    }).then(function(r) {
+        return r.json().catch(function() { return {}; }).then(function(d) {
+            if (!r.ok) throw new Error(d.detail || 'HTTP ' + r.status);
+            return d;
+        });
+    });
+}
+
+function say(kind, text) {
+    var el = document.getElementById('worker-message');
+    el.className = 'alert alert-' + kind;
+    el.textContent = text;
+    el.hidden = !text;
+}
+
+function showToken(name, env) {
+    document.getElementById('token-name').textContent = name;
+    document.getElementById('token-env').value = env;
+    document.getElementById('token-reveal').hidden = false;
+}
+
+function days(text) {
+    text = text.trim();
+    return text === '' ? null : Number(text);
+}
+
+var SHARING = {
+    private: '<span class="badge text-bg-light">only you</span>',
+    requested: '<span class="badge text-bg-warning" title="Only you, until an administrator approves">waiting for approval</span>',
+    approved: '<span class="badge text-bg-info">everyone</span>',
+    declined: '<span class="badge text-bg-light">only you</span><div class="small text-muted">An administrator declined to share it</div>'
+};
+
+function row(w) {
+    var status = !w.enabled
+        ? '<span class="badge bg-secondary" title="An administrator disabled it">disabled</span>'
+        : w.connected ? '<span class="badge bg-success">connected</span>' : '<span class="badge bg-danger">offline</span>';
+    if (w.token_expired) status += ' <span class="badge bg-danger">token expired</span>';
+    var on = w.sharing === 'approved' || w.sharing === 'requested';
+    var name = esc(w.name);
+    var data = ' data-id="' + esc(w.id) + '" data-name="' + name + '"';
+    return '<tr><td>' + (w.provider_id ? '<a href="/providers/' + esc(w.provider_id) + '">' + name + '</a>' : name) + '</td>' +
+        '<td>' + status + '</td>' +
+        '<td class="small">' + esc(w.models_label) + '</td>' +
+        '<td>' + SHARING[w.sharing] + '</td>' +
+        '<td class="text-nowrap text-end">' +
+        '<button type="button" class="btn btn-sm btn-outline-' + (on ? 'secondary' : 'primary') + '" data-share="' + (on ? '0' : '1') + '"' + data +
+        ' aria-label="' + (on ? 'Make ' + name + ' private' : 'Offer ' + name + ' to everyone') + '">' + (on ? 'Make private' : 'Offer to everyone') + '</button> ' +
+        '<button type="button" class="btn btn-sm btn-link" data-rotate' + data + ' title="New token" aria-label="New token for ' + name + '"><i class="bi bi-arrow-repeat" aria-hidden="true"></i></button>' +
+        '<button type="button" class="btn btn-sm btn-link text-danger" data-delete' + data + ' title="Remove" aria-label="Remove ' + name + '"><i class="bi bi-trash" aria-hidden="true"></i></button>' +
+        '</td></tr>';
+}
+
+function load() {
+    return send('GET', '/api/my-workers').then(function(d) {
+        document.getElementById('workers-body').innerHTML = d.workers.map(row).join('') ||
+            '<tr><td colspan="5" class="text-muted">No workers yet.</td></tr>';
+    }).catch(function(e) {
+        document.getElementById('workers-body').innerHTML = '<tr><td colspan="5" class="text-danger">' + esc(e.message) + '</td></tr>';
+    });
+}
+
+function fail(e) { say('danger', e.message); }
+
+document.getElementById('worker-form').addEventListener('submit', function(ev) {
+    ev.preventDefault();
+    var button = document.getElementById('worker-save');
+    button.disabled = true;
+    send('POST', '/api/my-workers', {
+        name: document.getElementById('worker-name').value.trim(),
+        expires_in_days: days(document.getElementById('worker-expiry').value),
+        shared: document.getElementById('worker-shared').checked
+    }).then(function(d) {
+        say('', '');
+        showToken(d.name, d.env_example);
+        ev.target.reset();
+        return load();
+    }).catch(fail).finally(function() { button.disabled = false; });
+});
+
+document.getElementById('token-copy').addEventListener('click', function() {
+    navigator.clipboard.writeText(document.getElementById('token-env').value);
+});
+
+document.getElementById('workers-body').addEventListener('click', function(ev) {
+    var btn = ev.target.closest('button');
+    if (!btn) return;
+    var url = '/api/my-workers/' + btn.dataset.id, name = btn.dataset.name;
+    if (btn.dataset.share) {
+        var on = btn.dataset.share === '1';
+        if (on && !confirm('Offer ' + name + ' to everyone? Their requests may run on it, and it sees their prompts.')) return;
+        send('POST', url + '/sharing', {shared: on}).then(function() { say('', ''); return load(); }).catch(fail);
+    } else if ('rotate' in btn.dataset) {
+        var answer = prompt('New token for ' + name + '. The current one stops working. Days until the new one expires (blank: never):', '');
+        if (answer === null) return;
+        send('POST', url + '/rotate', {expires_in_days: days(answer)}).then(function(d) {
+            say('', '');
+            showToken(name, d.env_example);
+            return load();
+        }).catch(fail);
+    } else if ('delete' in btn.dataset) {
+        if (!confirm('Remove worker ' + name + '? Its providers and token are deleted.')) return;
+        send('DELETE', url).then(function() { say('', ''); return load(); }).catch(fail);
+    }
+});
+
+load();
+setInterval(function() { if (!document.hidden) load(); }, 10000);
+</script>
+{% endif %}
+{% endblock %}

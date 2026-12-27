@@ -89,10 +89,16 @@ class WorkerSync:
         lcpp = self.clients.llamacpp.get(provider_id)
         return lcpp is not None and await lcpp.is_reachable(timeout=_PROBE_TIMEOUT)
 
-    async def add_worker_provider(self, name: str) -> Provider:
-        """Create the provider record a worker attaches to when it dials in."""
+    async def add_worker_provider(
+        self, name: str, *, private_to_user_id: int | None = None
+    ) -> Provider:
+        """Create the provider record a worker attaches to when it dials in,
+        for everyone or for one user alone."""
         provider = await self._db.add_provider(
-            name, ProviderProtocol.OLLAMA, worker_name=name
+            name,
+            ProviderProtocol.OLLAMA,
+            worker_name=name,
+            private_to_user_id=private_to_user_id,
         )
         provider_id = provider.require_id()
         url = f"{WORKER_URL_SCHEME}{name}"
@@ -100,6 +106,21 @@ class WorkerSync:
         await self._db.update_provider_status(provider_id, ProviderStatus.OFFLINE)
         provider.status = ProviderStatus.OFFLINE
         return provider
+
+    async def set_worker_sharing(
+        self,
+        worker: dict[str, Any],
+        sharing: str,
+        *,
+        expected: tuple[str, ...],
+    ) -> bool:
+        """See ``WorkerRepository.set_worker_sharing``. Under the worker's
+        lock, so a provider list being applied cannot add a provider with the
+        visibility the worker had before."""
+        async with self._worker_lock(int(worker["provider_id"])):
+            return await self._db.set_worker_sharing(
+                int(worker["id"]), sharing, expected=expected
+            )
 
     def _worker_lock(self, provider_id: int) -> asyncio.Lock:
         lock = self._worker_locks.get(provider_id)
@@ -396,6 +417,7 @@ class WorkerSync:
                 worker_name=f"{parent.worker_name}/{rid}",
                 worker_parent_id=parent_id,
                 worker_remote_id=rid,
+                private_to_user_id=parent.private_to_user_id,
             )
             await self._db.add_address(
                 child.require_id(),

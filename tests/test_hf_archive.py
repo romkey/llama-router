@@ -778,6 +778,8 @@ async def test_datasets_are_passed_on(rig: Rig) -> None:
     [
         "/api/repos/create",
         "/api/datasets/a/b/commit/main",
+        "/api/datasets/owner/paths-info/commit/main",
+        "/api/spaces/paths-info/name/commit/main",
         "/api/models/org/model/commit/main",
         "/api/models/org/model/settings",
         "/datasets/a/b",
