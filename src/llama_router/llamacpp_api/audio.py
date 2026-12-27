@@ -28,7 +28,9 @@ router = APIRouter()
 # How long a /v1/audio/voices answer is reused.
 VOICES_CACHE_TTL_S = 30.0
 # (from hub, hub's provider) -> (when fetched, voices).
-_voices_cache: dict[tuple[bool, int | None], tuple[float, list[dict[str, Any]]]] = {}
+_voices_cache: dict[
+    tuple[bool, int | None, int | None], tuple[float, list[dict[str, Any]]]
+] = {}
 _SPEECH_MEDIA_TYPES = {
     "mp3": "audio/mpeg",
     "opus": "audio/opus",
@@ -179,17 +181,19 @@ async def audio_voices(request: Request) -> JSONResponse:
     Needs an API key like the other endpoints. The answer is cached for a
     short while, so polling it does not fan out to every provider each time.
     """
-    await routing_preferences_from_request(deps.get_db(), request)
+    prefs = await routing_preferences_from_request(deps.get_db(), request)
     hub = from_hub(request)
     only = hub_provider(request)
-    cache_key = (hub, only)
+    owner = prefs.owner_user_id if prefs and not hub else None
+    pm = deps.get_pm()
+    infos = [i for i in await pm.list_provider_infos() if i.provider.visible_to(owner)]
+    if all(i.provider.private_to_user_id is None for i in infos):
+        owner = None  # nothing of their own: share the common answer
+    cache_key = (hub, only, owner)
     cached = _voices_cache.get(cache_key)
     now = time.monotonic()
     if cached is not None and now - cached[0] < VOICES_CACHE_TTL_S:
         return JSONResponse(content={"voices": cached[1]})
-    pm = deps.get_pm()
-    infos = await pm.list_provider_infos()
-
     all_voices: list[dict[str, Any]] = []
     seen: set[str] = set()
 

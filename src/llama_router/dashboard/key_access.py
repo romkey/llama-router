@@ -117,9 +117,13 @@ async def with_access(db: Database, key: dict[str, Any]) -> dict[str, Any]:
 # them can serve a request, it is refused rather than sent elsewhere.
 
 
-async def parse_provider_access(db: Database, raw: Any) -> tuple[int, ...] | None:
+async def parse_provider_access(
+    db: Database, raw: Any, *, owner: int | None = None, key_id: int | None = None
+) -> tuple[int, ...] | None:
     """Validate a body's ``allowed_providers`` value: None for any provider,
-    or the ids (which must exist) the key is limited to."""
+    or the ids (which must exist) the key is limited to. With *owner* (a user
+    editing their own key) they must be providers that user may use, or ones
+    already on the key *key_id*."""
     if raw is None:
         return None
     if not isinstance(raw, list):
@@ -139,7 +143,11 @@ async def parse_provider_access(db: Database, raw: Any) -> tuple[int, ...] | Non
             )
     ids = tuple(dict.fromkeys(raw))
     if ids:
-        known = {p.id for p in await db.list_providers()}
+        providers = await db.list_providers()
+        known = {p.id for p in providers if owner is None or p.visible_to(owner)}
+        if key_id is not None:
+            held = await db.get_api_key_provider_access(key_id)
+            known |= {p["id"] for p in held["providers"]} if held else set()
         missing = [p for p in ids if p not in known]
         if missing:
             raise HTTPException(

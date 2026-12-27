@@ -31,7 +31,7 @@ from ..llamacpp_api import deps as api_deps
 from ..llamacpp_api.decisions import serve as serve_decision
 from ..routing_table import decides_natively
 from . import deps
-from .pages import dash_page_ctx, templates
+from .pages import _person_id, dash_page_ctx, templates
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,10 @@ def calibration_from_body(
 @router.get("/decisions", response_class=HTMLResponse)
 async def decisions_page(request: Request) -> Response:
     """Calibrate models for decision questions and try questions out."""
-    models = [m["name"] for m in await deps.get_db().list_all_models()]
+    models = [
+        m["name"]
+        for m in await deps.get_db().list_all_models(user_id=_person_id(request))
+    ]
     return templates.TemplateResponse(
         request,
         "decisions.html",

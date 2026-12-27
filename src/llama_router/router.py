@@ -382,7 +382,9 @@ class Router:
                     {
                         m.name
                         for p in inputs.providers
-                        if p.id is not None and p.status != ProviderStatus.OFFLINE
+                        if p.id is not None
+                        and p.status != ProviderStatus.OFFLINE
+                        and p.visible_to(None)
                         for m in inputs.models.get(p.id, [])
                     }
                 )
@@ -620,6 +622,7 @@ class Router:
         With *record* false the session binding is consulted but not changed,
         as :meth:`explain` needs.
         """
+        table = table.view(_viewer(preferences))
         strict = bool(preferences and preferences.strict_pins)
         path = resolve_endpoint(endpoint)
         if session is not None and not self.affinity_enabled(preferences):
@@ -975,6 +978,8 @@ class Router:
         *,
         session: str | None = None,
     ) -> dict[str, Any]:
+        viewer = _viewer(preferences)
+        table = table.view(viewer)
         path = resolve_endpoint(endpoint)
         affinity_on = self.affinity_enabled(preferences)
         protocol, endpoint_cls = ENDPOINTS[path]
@@ -1031,12 +1036,21 @@ class Router:
         bound = self.affinity.peek(session) if session and affinity_on else None
         if session:
             out["session"] = self._explain_session(
-                session, bound, decision, mode, affinity_on, model_name in pins
+                session, bound, decision, mode, affinity_on, model_name in pins, viewer
             )
 
         if target != model_name:
             return self._explain_private(
-                out, table, decision, model_name, target, path, protocol, bound, allowed
+                out,
+                table,
+                decision,
+                model_name,
+                target,
+                path,
+                protocol,
+                bound,
+                allowed,
+                viewer,
             )
 
         if mode == "chaos" and model_name not in pins:
@@ -1105,6 +1119,7 @@ class Router:
                 chosen_model,
                 strict,
                 allowed,
+                viewer,
             )
             out["steps"].append(step)
             if step.get("refused"):
@@ -1137,13 +1152,14 @@ class Router:
         protocol: str | None,
         bound: Binding | None,
         allowed: frozenset[int] | None = None,
+        viewer: int | None = None,
     ) -> dict[str, Any]:
         """The rest of :meth:`explain_with` for the owner's private group
         *model_name*, filed under *target*: one step, without pins, fallbacks
         or chaos, as :meth:`route_with` routes it."""
         request = out["request"]
         mode = request["mode"] if request["mode"] in MODES else DEFAULT_MODE
-        members = list(table.private_labels.get(target, ()))
+        members = list(table.member_labels(target, viewer))
         out["fallback_chain"] = [model_name]
         chosen_id = decision.provider.id if decision is not None else None
         step = self._explain_step(
@@ -1160,6 +1176,7 @@ class Router:
             request["hub_only"],
             decision.model_key if decision is not None else None,
             allowed=allowed,
+            viewer=viewer,
         )
         step["model"] = model_name
         step["group"] = {"name": model_name, "members": members, "private": True}
@@ -1183,6 +1200,7 @@ class Router:
         chosen_model: str | None = None,
         strict: bool = False,
         allowed: frozenset[int] | None = None,
+        viewer: int | None = None,
     ) -> dict[str, Any]:
         step: dict[str, Any] = {"model": model, "pinned_provider_id": None}
         if table.is_group(model):
@@ -1303,7 +1321,9 @@ class Router:
                 f"provider{'' if skipped == 1 else 's'} skipped"
             )
         rows.extend(
-            self._unroutable(model, protocol, {c.provider_id for c in all_cands})
+            self._unroutable(
+                model, protocol, {c.provider_id for c in all_cands}, viewer
+            )
         )
         eligible = [r for r in rows if r["excluded"] is None]
         # The real decision ranks first, so ties read the same way it broke them.
@@ -1381,11 +1401,14 @@ class Router:
         mode: str,
         enabled: bool,
         pinned: bool,
+        viewer: int | None = None,
     ) -> dict[str, Any]:
         info: dict[str, Any] = {
             "key": short_key(session),
             "bound_provider_id": bound.provider_id if bound else None,
-            "bound_provider": self._provider_name(bound.provider_id if bound else None),
+            "bound_provider": self._provider_name(
+                bound.provider_id if bound else None, viewer
+            ),
             "bound_model": bound.model if bound else None,
             "honored": False,
         }
@@ -1431,16 +1454,16 @@ class Router:
             )
         return info
 
-    def _provider_name(self, provider_id: int | None) -> str | None:
+    def _provider_name(self, provider_id: int | None, viewer: int | None) -> str | None:
         if provider_id is None or self._inputs is None:
             return None
         for p in self._inputs.providers:
-            if p.id == provider_id:
+            if p.id == provider_id and p.visible_to(viewer):
                 return p.name
         return None
 
     def _unroutable(
-        self, model: str, protocol: str | None, seen: set[int]
+        self, model: str, protocol: str | None, seen: set[int], viewer: int | None
     ) -> list[dict[str, Any]]:
         """Providers that list the model but cannot take this request."""
         inputs = self._inputs
@@ -1448,7 +1471,7 @@ class Router:
             return []
         rows = []
         for p in inputs.providers:
-            if p.id is None or p.id in seen:
+            if p.id is None or p.id in seen or not p.visible_to(viewer):
                 continue
             names = {
                 n
@@ -1660,6 +1683,14 @@ def _capacity_text(capacity: CapacityLimits, provider_id: int) -> str:
     if gate.queued:
         text += f", {gate.queued} queued"
     return text
+
+
+def _viewer(preferences: RoutingPreferences | None) -> int | None:
+    """The user whose private providers a request may use: its key's owner.
+    A hub gets none of them, whoever owns the key its requests come with."""
+    if preferences is None or preferences.hub_only:
+        return None
+    return preferences.owner_user_id
 
 
 def _group_of(table: RoutingTable, name: str) -> str | None:
