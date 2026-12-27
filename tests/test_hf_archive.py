@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import httpx
@@ -18,7 +19,7 @@ from llama_router.hf_archive import archive as archive_mod
 from llama_router.hf_archive import download as download_mod
 from llama_router.hf_archive.app import create_app, parse_range
 from llama_router.hf_archive.archive import Archive
-from llama_router.hf_archive.hub import LOOP_HEADER, HubClient
+from llama_router.hf_archive.hub import LOOP_HEADER, HubClient, HubError
 from llama_router.hf_archive.store import (
     ArchiveStore,
     InvalidNameError,
@@ -182,7 +183,8 @@ class FakeHub:
             start, _, end = wanted.removeprefix("bytes=").partition("-")
             data = data[int(start) : int(end) + 1 if end else None]
             status = 206
-        cut = self.cuts.pop(0) if self.cuts else None
+        # Small files are not cut, nor are checks of whether one can be read.
+        cut = self.cuts.pop(0) if self.cuts and path.endswith(".gguf") else None
         return httpx.Response(status, stream=Body(data, cut, self.gate))
 
     def _dataset(self, request: httpx.Request) -> httpx.Response:
@@ -197,6 +199,9 @@ class FakeHub:
                     "X-Xet-Hash": "abc",
                 },
             )
+        if request.url.path.endswith(".json"):
+            kind = {"Content-Type": "application/json"}
+            return httpx.Response(200, content=DATASET_JSON, headers=kind)
         return httpx.Response(200, content=b"dataset")
 
     def downloads(self) -> int:
@@ -205,6 +210,7 @@ class FakeHub:
         )
 
 
+DATASET_JSON = b'{"a":  1.0,\n "xetHash": "mine"}\n'
 BIG = bytes(range(256)) * 40  # 10240 bytes
 CONFIG = b'{"a": 1}'
 
@@ -255,7 +261,9 @@ async def rig(
     await archive.start()
     app = create_app(archive)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://archive.test"
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://archive.test",
+        follow_redirects=True,
     ) as http:
         yield Rig(hub, archive, http, tmp_path / "a", clock)
     await archive.close()
@@ -397,6 +405,111 @@ async def test_failure_before_the_first_byte_is_an_error_reply(rig: Rig) -> None
     assert "x-error-message" in resp.headers
 
 
+async def test_head_leads_to_the_exact_version(rig: Rig) -> None:
+    resp = await rig.http.head(BIG_URL, follow_redirects=False)
+    assert resp.status_code == 307
+    assert resp.headers["location"] == f"/{REPO}/resolve/{C1}/q/big.gguf"
+    assert resp.headers["x-repo-commit"] == C1
+    exact = await rig.http.head(resp.headers["location"], follow_redirects=False)
+    assert exact.status_code == 200
+
+
+@pytest.mark.parametrize("trouble", ["removed", "down", "slow"])
+async def test_head_never_promises_a_file_that_get_would_not_send(
+    rig: Rig, trouble: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The new version's weights were never archived, the old one's were, and
+    they are the same size, so a client could not tell them apart."""
+    await rig.get(BIG_URL)
+    await drain()
+    rig.hub.commits[C2] = {"config.json": b"new", "q/big.gguf": BIG[::-1]}
+    rig.hub.refs["main"] = C2
+    rig.later()
+    await rig.get(CONFIG_URL)
+    if trouble == "removed":
+        rig.hub.status = 404
+    elif trouble == "down":
+        rig.hub.down = True
+    else:
+        monkeypatch.setattr(archive_mod, "PATIENCE_SECONDS", 0.05)
+
+        async def never(*_args: Any) -> None:
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(rig.archive.hub, "check_readable", never)
+    head = await rig.http.head(BIG_URL)
+    assert head.headers["x-repo-commit"] == C1
+    assert head.headers["x-linked-etag"] == f'"{sha256(BIG)}"'
+    assert (await rig.get(str(head.url))).content == BIG
+
+
+async def test_rest_of_a_file_never_comes_from_another_version(rig: Rig) -> None:
+    await rig.get(BIG_URL)
+    await drain()
+    rig.hub.commits[C2] = {"config.json": b"new", "q/big.gguf": BIG[::-1]}
+    rig.hub.refs["main"] = C2
+    rig.later()
+    await rig.get(CONFIG_URL)
+    rig.hub.down = True
+    resp = await rig.get(BIG_URL, headers={"Range": "bytes=5000-"})
+    assert resp.status_code == 502
+
+
+async def test_client_with_part_of_a_corrupt_file_is_sent_all_of_it(rig: Rig) -> None:
+    await rig.get(CONFIG_URL)
+    await drain()
+    rig.hub.corrupt = True
+    snap = await rig.archive.resolve(REPO, "main", None)
+    download = await rig.archive.download(snap, snap.files["q/big.gguf"], None)
+    assert download is not None
+    await drain()
+    assert download.error is not None
+    rig.hub.corrupt = False
+    rest = {"Range": "bytes=5000-"}
+    for _ in range(2):  # while it downloads again, and from the archive
+        resp = await rig.get(BIG_URL, headers=rest)
+        assert (resp.status_code, resp.content) == (200, BIG)
+        await drain()
+    rig.clock.now += archive_mod.CORRUPT_SECONDS
+    assert (await rig.get(BIG_URL, headers=rest)).status_code == 206
+
+
+async def test_leftover_that_is_whole_but_wrong_is_fetched_again(rig: Rig) -> None:
+    part = rig.root / "incoming" / f"{sha256(BIG)}.part"
+    part.write_bytes(bytes(len(BIG)))
+    assert (await rig.get(BIG_URL)).content == BIG
+    await drain()
+    part.write_bytes(BIG)
+    (rig.root / "blobs" / part.stem).unlink()
+    before = rig.hub.downloads()
+    assert (await rig.get(BIG_URL)).content == BIG
+    assert rig.hub.downloads() == before
+
+
+async def test_file_is_listed_in_every_version_that_waited_for_it(rig: Rig) -> None:
+    rig.hub.commits[C2] = {"q/big.gguf": BIG}
+    gate = rig.hub.gate = asyncio.Event()
+    replies = [
+        asyncio.create_task(rig.get(f"/{REPO}/resolve/{c}/q/big.gguf"))
+        for c in (C1, C2)
+    ]
+    while len([p for d in rig.archive._downloads.values() for p in d.places]) < 2:
+        await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(*replies)
+    await drain()
+    for commit in (C1, C2):
+        link = rig.root / "models" / REPO / "commits" / commit / "files/q/big.gguf"
+        assert link.read_bytes() == BIG
+
+
+async def test_error_text_from_the_hub_is_made_fit_for_a_header(rig: Rig) -> None:
+    error = HubError(403, "ask “nicely”\n", {"X-Error-Message": "“ask”\n"})
+    rig.archive.hub.info = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    resp = await rig.get(CONFIG_URL)
+    assert (resp.status_code, resp.headers["x-error-message"]) == (403, "?ask?")
+
+
 async def test_empty_file(rig: Rig) -> None:
     rig.hub.commits[C1]["empty.txt"] = b""
     for _ in range(2):
@@ -415,6 +528,24 @@ async def test_full_disk_passes_files_on_without_storing(
     part = await rig.get(BIG_URL, headers={"Range": "bytes=5-9"})
     assert part.content == BIG[5:10]
     assert list((rig.root / "blobs").iterdir()) == []
+
+
+async def test_files_asked_for_together_do_not_overfill_the_disk(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = BIG[::-1]
+    rig.hub.commits[C1]["other.gguf"] = other
+    monkeypatch.setattr(rig.archive.store, "free_bytes", lambda: len(BIG) + 100)
+    gate = rig.hub.gate = asyncio.Event()
+    snap = await rig.archive.resolve(REPO, "main", None)
+    started = await asyncio.gather(
+        *(
+            rig.archive.download(snap, snap.files[p], None)
+            for p in ("q/big.gguf", "other.gguf")
+        )
+    )
+    assert started.count(None) == 1
+    gate.set()
 
 
 async def test_client_far_ahead_of_the_download_is_not_kept_waiting(
@@ -470,6 +601,24 @@ async def test_model_gated_later_stays_available(rig: Rig) -> None:
     # Someone the Hub lets in gets the new version.
     mine = {"Authorization": "Bearer hf_good"}
     assert (await rig.get(BIG_URL, headers=mine)).content == b"y" * 50
+
+
+async def test_gating_without_a_new_commit_covers_files_not_archived(rig: Rig) -> None:
+    await rig.get(CONFIG_URL)  # recorded while public
+    rig.hub.gated = True
+    rig.later()
+    gate = rig.hub.gate = asyncio.Event()
+    mine = {"Authorization": "Bearer hf_good"}
+    allowed = asyncio.create_task(rig.get(BIG_URL, headers=mine))
+    while not rig.archive._downloads:
+        await asyncio.sleep(0)
+    # Someone else's download is under way, but this client may not join it.
+    async with asyncio.timeout(5):
+        assert (await rig.get(BIG_URL)).status_code == 401
+        by_commit = f"/{REPO}/resolve/{C1}/q/big.gguf"
+        assert (await rig.get(by_commit)).status_code == 401
+    gate.set()
+    assert (await allowed).content == BIG
 
 
 async def test_gated_file_archived_by_one_client_is_open_to_all(rig: Rig) -> None:
@@ -619,7 +768,36 @@ async def test_datasets_are_passed_on(rig: Rig) -> None:
     assert "location" not in head.headers
     assert "x-xet-hash" not in head.headers
     assert (await rig.get("/datasets/a/b/resolve/main/x")).content == b"dataset"
+    json_file = await rig.get("/datasets/a/b/resolve/main/x.json")
+    assert json_file.content == DATASET_JSON
     assert list((rig.root / "models").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/repos/create",
+        "/api/datasets/a/b/commit/main",
+        "/api/models/org/model/commit/main",
+        "/api/models/org/model/settings",
+        "/datasets/a/b",
+        "/api/datasets/a/b/paths-info/..%2F..%2F..%2F..%2Frepos/create",
+    ],
+)
+async def test_writes_are_not_passed_on(rig: Rig, path: str) -> None:
+    rig.archive._own_token = "hf_good"  # noqa: S105
+    resp = await rig.http.post(path, json={})
+    assert resp.status_code in (403, 404)
+    assert rig.hub.requests == []
+
+
+async def test_own_token_is_only_for_reading_repositories(rig: Rig) -> None:
+    rig.archive._own_token = "hf_good"  # noqa: S105
+    await rig.get("/api/whoami-v2")
+    await rig.http.post("/api/datasets/a/b/paths-info/main", json={"paths": []})
+    await rig.get("/api/whoami-v2", headers={"Authorization": "Bearer hf_mine"})
+    sent = [r.headers.get("authorization") for r in rig.hub.requests]
+    assert sent == [None, "Bearer hf_good", "Bearer hf_mine"]
 
 
 async def test_upstream_leading_back_here_is_an_error(rig: Rig) -> None:

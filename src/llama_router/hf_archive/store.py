@@ -29,7 +29,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -307,6 +307,11 @@ class ArchiveStore:
         """Whether any file of the commit was archived."""
         folder = self._commit_dir(repo, commit) / "files"
         return folder.is_dir() and any(folder.iterdir())
+
+    def read_blob(self, entry: Entry) -> Iterator[bytes]:
+        with self.blob_path(entry.oid).open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                yield chunk
 
     def commit_part(self, oid: str) -> None:
         """Turn a verified download into a blob."""
