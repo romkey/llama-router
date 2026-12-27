@@ -625,6 +625,26 @@ async def test_repairing_a_damaged_file_repairs_the_providers_copy(
     assert not config.exists()
 
 
+async def test_failed_repair_is_tried_again_at_the_next_check(
+    rig: Rig, keeper: Keeper, models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (ours,) = await hf_download.download(REPO, "*.gguf", None, None, keeper)
+    await drain()
+    (rig.root / "blobs" / sha256(BIG)).write_bytes(bytes(len(BIG)))
+    await keeper.check(everything=True)
+
+    def refuse(*_args: object) -> None:
+        raise OSError("read-only file system")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(rig.archive.store, "export", refuse)
+        assert (await rig.get(BIG_URL)).content == BIG
+        await drain()
+    assert ours.read_bytes() != BIG
+    await keeper.check()
+    assert ours.read_bytes() == BIG
+
+
 async def test_download_replaces_an_older_file(
     rig: Rig, keeper: Keeper, models: Path
 ) -> None:

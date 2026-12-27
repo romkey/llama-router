@@ -104,6 +104,7 @@ class Keeper:
                     logger.exception("Checking %s in the archive failed", repo)
                 finally:
                     self._asking = None
+            await asyncio.to_thread(self.store.retry_repairs)
             before = time.time() - (0 if everything else RECHECK_AFTER_SECONDS)
             for oid in await asyncio.to_thread(self.store.blobs_to_check, before):
                 try:

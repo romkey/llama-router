@@ -405,6 +405,14 @@ class ArchiveStore:
                 places.append(str(path.absolute()))
                 self._write_json(self.root / "exports.json", exports)
 
+    def retry_repairs(self) -> None:
+        """Repair what could not be when the good copy arrived, such as files
+        on a disk that was not mounted."""
+        folder = self.root / "damaged"
+        for damaged in list(folder.iterdir()) if folder.is_dir() else []:
+            if _OID.fullmatch(damaged.name) and self.blob_path(damaged.name).exists():
+                self._repair_exports(damaged.name)
+
     def _repair_exports(self, oid: str) -> None:
         """A blob found damaged is still what files linked to it hold. Give
         them the good copy that has just arrived."""
