@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 
@@ -83,7 +85,7 @@ def test_second_factor_reset_command_does_not_start_servers(
 
 @pytest.fixture
 def isolated_run(
-    monkeypatch: pytest.MonkeyPatch, database_url: str
+    monkeypatch: pytest.MonkeyPatch, database_url: str, tmp_path: Path
 ) -> list[uvicorn.Config]:
     """Run ``run()`` against the test database; servers return at once.
 
@@ -110,6 +112,7 @@ def isolated_run(
     monkeypatch.setattr(access, "filters", list(access.filters))
 
     monkeypatch.setattr(main_mod, "Database", lambda: Database(database_url))
+    monkeypatch.setattr(settings, "hf_archive_dir", str(tmp_path / "archive"))
     monkeypatch.setattr(settings, "admin_username", "")
     monkeypatch.setattr(settings, "oidc_issuer", "")
     served: list[uvicorn.Config] = []
@@ -121,17 +124,21 @@ def isolated_run(
     return served
 
 
+@pytest.mark.parametrize("archive", [True, False])
 @pytest.mark.parametrize("shared_port", [True, False])
 @pytest.mark.parametrize("quiet", [True, False])
 async def test_run_starts_one_server_per_port_and_shuts_down(
     isolated_run: list[uvicorn.Config],
     monkeypatch: pytest.MonkeyPatch,
+    archive: bool,
     shared_port: bool,
     quiet: bool,
 ) -> None:
     from llama_router.dashboard import deps as dash_deps
     from llama_router.shared_port import SharedPortApp
 
+    monkeypatch.setattr(settings, "hf_archive_enabled", archive)
+    monkeypatch.setattr(settings, "hf_archive_port", 18003)
     monkeypatch.setattr(settings, "api_on_dashboard_port", shared_port)
     monkeypatch.setattr(settings, "quiet_health_checks", quiet)
     monkeypatch.setattr(settings, "dashboard_port", 18000)
@@ -141,7 +148,7 @@ async def test_run_starts_one_server_per_port_and_shuts_down(
     assert await asyncio.wait_for(main_mod.run(), 10) == 0
 
     ports = [c.port for c in isolated_run]
-    assert ports == [18000, 18001, 18002]
+    assert ports == [18000, 18001, 18002] + ([18003] if archive else [])
     assert isinstance(isolated_run[0].app, SharedPortApp) is shared_port
     assert (
         any(
@@ -153,6 +160,25 @@ async def test_run_starts_one_server_per_port_and_shuts_down(
     # Shutdown ran: the database run() opened is closed.
     with pytest.raises(RuntimeError):
         await dash_deps.get_db()._select_one("SELECT 1", ())
+
+
+async def test_archive_without_a_usable_folder_does_not_stop_the_router(
+    isolated_run: list[uvicorn.Config],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "file").write_text("")
+    monkeypatch.setattr(settings, "hf_archive_dir", str(tmp_path / "file" / "x"))
+    assert await asyncio.wait_for(main_mod.run(), 10) == 0
+    assert len(isolated_run) == 3
+
+
+def test_signed_urls_are_not_logged() -> None:
+    url = httpx.URL("https://us.aws.cdn.hf.co/a?Signature=secret")
+    other = httpx.URL("http://host/api?x=1")
+    record = logging.LogRecord("httpx", 20, "", 0, "%s %s", (url, other), None)
+    assert main_mod.HideSignedUrls().filter(record)
+    assert record.getMessage() == "https://us.aws.cdn.hf.co/a http://host/api?x=1"
 
 
 async def test_run_closes_everything_when_a_server_fails(

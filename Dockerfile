@@ -25,6 +25,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH=/venv/bin:$PATH \
     LLAMA_ROUTER_DATABASE_PATH=/app/data/llama_router.db \
     LLAMA_ROUTER_HF_MODELS_DIR=/app/data/hf_models \
+    LLAMA_ROUTER_HF_ARCHIVE_DIR=/app/data/hf_archive \
     HF_HOME=/app/data/hf \
     HF_HUB_DISABLE_UPDATE_CHECK=1
 WORKDIR /app
@@ -62,7 +63,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --all-extras
-EXPOSE 80 8080 11434
+EXPOSE 80 8080 9210 11434
 CMD ["python", "-m", "llama_router"]
 
 FROM base AS production
@@ -74,5 +75,5 @@ RUN groupadd --system --gid 10001 app \
  && chown 10001:10001 /app/data
 COPY --from=build /venv /venv
 USER 10001:10001
-EXPOSE 80 8080 11434
+EXPOSE 80 8080 9210 11434
 CMD ["llama-router"]

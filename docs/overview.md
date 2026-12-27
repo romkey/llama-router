@@ -2,8 +2,8 @@
 
 **What:** an LLM router that puts many Ollama and OpenAI-compatible backends
 (and cloud APIs) behind one Ollama API, one OpenAI API and a web dashboard.
-**Runs as:** one process with three HTTP servers: dashboard :80, Ollama API
-:11434, OpenAI API :8080.
+**Runs as:** one process with four HTTP servers: dashboard :80, Ollama API
+:11434, OpenAI API :8080, Hugging Face archive :9210.
 **Talks to:** LLM backends over HTTP; SQLite by default (PostgreSQL or MySQL
 optional); other llama-routers over WebSocket worker links; Hugging Face;
 optionally Sentry, an OpenID Connect provider and an SMTP server.
@@ -19,6 +19,9 @@ optionally Sentry, an OpenID Connect provider and an SMTP server.
   `login.py`, `users.py`, `providers.py`, `workers.py`, ...); `pages.py` holds the templates and page context,
   `form_values.py` form parsing, `auth_core.py` passwords, session cookies and safe redirects.
 - `src/llama_router/metrics.py`: Prometheus text format for `GET /metrics`.
+- `src/llama_router/hf_archive/`: permanent archive of Hugging Face models, served as an `HF_ENDPOINT`:
+  `store.py` files on disk, `hub.py` requests to Hugging Face, `download.py` downloads readable while they
+  run, `archive.py` which commit a client gets, `app.py` HTTP. It never evicts anything.
 - `src/llama_router/catalog_changes.py`, `catalog_digest.py`, `mailer.py`: finds and sums up provider and model
   changes; the background task that records and emails them; SMTP. `dashboard/routes/changes.py` is the Changes page.
 - `src/llama_router/worker_link/`: hub and worker links.

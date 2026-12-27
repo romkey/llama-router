@@ -160,6 +160,21 @@ values once saved.
 | `AUTO_BENCHMARK_CHECK_SECONDS` | `60` | How often to look for idle providers with work |
 | `AUTO_BENCHMARK_CONCURRENCY` | `1` | Providers benchmarked at once; each runs one benchmark at a time |
 
+## Hugging Face archive
+
+See [Hugging Face archive](../README.md#hugging-face-archive) in the README.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `HF_ARCHIVE_ENABLED` | `true` | Run the archive |
+| `HF_ARCHIVE_DIR` | `./hf_archive` (Docker: `/app/data/hf_archive`) | Where models are kept |
+| `HF_ARCHIVE_HOST` | `127.0.0.1` | Bind address. The archive has no sign-in: set `0.0.0.0` only on a trusted network |
+| `HF_ARCHIVE_PORT` | `9210` | Port |
+| `HF_ARCHIVE_UPSTREAM` | *(empty)* | Where models come from. Empty: the router's `HF_ENDPOINT`, else `https://huggingface.co` |
+| `HF_ARCHIVE_TOKEN` | *(empty)* | Hugging Face token for clients that send none. **Everyone who can reach the archive can then download whatever this token can.** The router's own `HF_TOKEN` is not used for this |
+| `HF_ARCHIVE_REVALIDATE_SECONDS` | `60` | How long an answer about which commit a branch points at is relied on |
+| `HF_ARCHIVE_MIN_FREE_BYTES` | `10737418240` | Free space to leave on the disk. A file that would leave less is passed on without being archived; nothing is ever deleted to make room |
+
 ## Former Ollama registry cache
 
 The cache was removed. Ollama still stores models pulled through it as

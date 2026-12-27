@@ -9,6 +9,7 @@ import logging
 import signal
 from collections.abc import Iterator
 
+import httpx
 import uvicorn
 
 from . import __version__, background, router_identity
@@ -23,6 +24,8 @@ from .dashboard.app import app as dash_app
 from .dashboard.initial_admin import ensure_initial_admin
 from .dashboard.oidc import CALLBACK_PATH, OIDCConfig
 from .database import Database
+from .hf_archive import archive_from_settings
+from .hf_archive.app import create_app as create_hf_archive
 from .key_lifecycle import IdleSweep
 from .llamacpp_api import deps as lcpp_deps
 from .llamacpp_api.app import app as lcpp_app
@@ -66,6 +69,20 @@ class QuietHealthChecks(logging.Filter):
         if str(path).partition("?")[0] not in _HEALTH_PATHS:
             return True
         return not 200 <= status < 300
+
+
+class HideSignedUrls(logging.Filter):
+    """Drops the query from the URLs httpx logs for Hugging Face's CDN."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                a.copy_with(query=None)
+                if isinstance(a, httpx.URL) and a.host.endswith(".hf.co")
+                else a
+                for a in record.args
+            )
+        return True
 
 
 class _Server(uvicorn.Server):
@@ -176,6 +193,33 @@ async def run() -> int:
         await db.close()
 
 
+async def _archive_server() -> _Server | None:
+    """The Hugging Face archive's server, or None when it is off or has
+    nowhere to store models: routing goes on without it."""
+    if not settings.hf_archive_enabled:
+        return None
+    archive = archive_from_settings()
+    try:
+        await archive.start()
+    except OSError as exc:
+        logger.error("Hugging Face archive is off: %s", exc)
+        await archive.close()
+        return None
+    # httpx logs every URL, and those of Hugging Face's CDN are signed.
+    logging.getLogger("httpx").addFilter(HideSignedUrls())
+    return _Server(
+        uvicorn.Config(
+            create_hf_archive(archive),
+            host=settings.hf_archive_host,
+            port=settings.hf_archive_port,
+            log_level="info",
+            # A client in the middle of a large file must not hold up a
+            # restart; the archive's own download resumes afterwards.
+            timeout_graceful_shutdown=5,
+        )
+    )
+
+
 async def _serve(db: Database) -> int:
     """Start everything on *db* and serve until told to stop."""
     # Before any provider is contacted: relayed requests carry the ID.
@@ -248,11 +292,19 @@ async def _serve(db: Database) -> int:
         _Server(lcpp_config),
     ]
 
+    archive_server = await _archive_server()
+    if archive_server is not None:
+        servers.append(archive_server)
+
     logger.info(
-        "Starting llama-router: dashboard on :%d, Ollama API on :%d, OpenAI API on :%d",
+        "Starting llama-router: dashboard on :%d, Ollama API on :%d, "
+        "OpenAI API on :%d, Hugging Face archive %s",
         settings.dashboard_port,
         settings.api_port,
         settings.llamacpp_port,
+        f"on {settings.hf_archive_host}:{settings.hf_archive_port}"
+        if archive_server is not None
+        else "off",
     )
 
     if settings.api_on_dashboard_port:
