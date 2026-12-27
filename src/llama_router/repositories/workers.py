@@ -65,19 +65,21 @@ class WorkerRepository(Repository):
         sharing: str,
         *,
         expected: tuple[str, ...],
-        notify_admins: bool = False,
+        notify_admins: bool | None = False,
     ) -> bool:
         """Move a user's worker to *sharing* if it is in one of the *expected*
         states now, and show or hide its providers to match, both or neither.
-        False when it was in another state (or is gone)."""
+        False when it was in another state (or is gone). *notify_admins* sets
+        or clears the pending email about it; None leaves it as it is."""
         marks = ", ".join("?" for _ in expected)
         sf = self._require_session_factory()
         async with sf() as session, session.begin():
             stmt, bind = qmark(
-                "UPDATE workers SET sharing = ?, notice_pending = ? "  # noqa: S608 - placeholders only; values are bound
+                "UPDATE workers SET sharing = ?, "  # noqa: S608 - placeholders only; values are bound
+                "notice_pending = COALESCE(?, notice_pending) "
                 f"WHERE id = ? AND owner_user_id IS NOT NULL AND sharing IN ({marks})",
                 sharing,
-                int(notify_admins),
+                None if notify_admins is None else int(notify_admins),
                 worker_id,
                 *expected,
             )

@@ -113,7 +113,7 @@ class WorkerSync:
         sharing: str,
         *,
         expected: tuple[str, ...],
-        notify_admins: bool = False,
+        notify_admins: bool | None = False,
     ) -> bool:
         """See ``WorkerRepository.set_worker_sharing``. Under the worker's
         lock, so a provider list being applied cannot add a provider with the

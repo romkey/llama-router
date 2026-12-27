@@ -356,6 +356,22 @@ async def test_admin_added_workers_stay_public(hub: Any) -> None:
     assert (await db.get_provider(made["provider_id"])).visible_to(None)
 
 
+async def test_withdrawing_an_offer_keeps_the_registration_notice(hub: Any) -> None:
+    c, db, _ = hub
+    ann, _ = await _people(db)
+    root = await _admin(db)
+    body = {"name": "box", "shared": True}
+    wid = (await c.post("/api/my-workers", headers=_as(ann), json=body)).json()["id"]
+    share = f"/api/my-workers/{wid}/sharing"
+    await c.post(share, headers=_as(ann), json={"shared": False})
+    assert [w["id"] for w in await db.list_worker_notices()] == [wid]
+    # An administrator who decides on an offer knows about the worker.
+    await c.post(share, headers=_as(ann), json={"shared": True})
+    decide = f"/api/workers/{wid}/sharing"
+    await c.post(decide, headers=_as(root), json={"approve": False})
+    assert await db.list_worker_notices() == []
+
+
 async def test_an_admins_own_offer_needs_no_approval(hub: Any) -> None:
     c, db, _ = hub
     root = await _admin(db)
