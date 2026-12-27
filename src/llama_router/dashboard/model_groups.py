@@ -90,13 +90,21 @@ def _member_available(
     return False
 
 
-async def _provider_names(db: Database) -> dict[int, str]:
-    return {p.id: p.name for p in await db.list_providers() if p.id is not None}
+async def _provider_names(db: Database, user_id: int | None = None) -> dict[int, str]:
+    """Providers *user_id* (None: anyone) may use, by id."""
+    return {
+        p.id: p.name
+        for p in await db.list_providers()
+        if p.id is not None and p.visible_to(user_id)
+    }
 
 
-async def _served_names(db: Database) -> set[str]:
+async def _served_names(db: Database, user_id: int | None = None) -> set[str]:
     names: set[str] = set()
+    providers = await _provider_names(db, user_id)
     for m in await db.get_all_provider_models():
+        if m.provider_id not in providers:
+            continue
         names.add(m.name)
         if m.raw_name:
             names.add(m.raw_name)
@@ -144,8 +152,13 @@ async def _member(db: Database, body: dict[str, Any]) -> tuple[str, int | None]:
         raise HTTPException(
             status_code=400, detail="provider_id must be a number"
         ) from exc
-    if await db.get_provider(pid) is None:
+    provider = await db.get_provider(pid)
+    if provider is None:
         raise HTTPException(status_code=404, detail="provider not found")
+    if not provider.visible_to(None):
+        raise HTTPException(
+            status_code=400, detail=f"{provider.name} is private to its owner"
+        )
     return model, pid
 
 

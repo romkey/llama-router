@@ -571,7 +571,11 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         }
 
     def shares_with_hub(self, provider: Provider) -> bool:
-        return provider.hub_shared and provider.id not in self.hub_loopback_ids()
+        return (
+            provider.hub_shared
+            and provider.private_to_user_id is None
+            and provider.id not in self.hub_loopback_ids()
+        )
 
     def hub_offers(self, providers: list[Provider]) -> list[Provider]:
         """Which of *providers* to list for a hub that sees them one by one.

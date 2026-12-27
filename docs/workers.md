@@ -35,6 +35,46 @@ and the worker's **Workers** tab says the URL has no worker endpoint. Set
 `LLAMA_ROUTER_API_ON_DASHBOARD_PORT=true` on the hub, or route `/worker/ws` to
 the Ollama port in the proxy with WebSocket upgrades passed through.
 
+## Workers users register for themselves
+
+Any signed-in user can connect a llama-router of their own on the hub's
+**My workers** page (`/my-workers`, `/api/my-workers`). The worker is named
+`<username>/<name>`, and a user may have
+`LLAMA_ROUTER_MAX_WORKERS_PER_USER` of them (5 by default; 0: no limit).
+
+**Private at first.** The worker's providers and models can be used only by
+requests with API keys the owner issued, and by their dashboard chats. Nobody
+else is routed to them or sees them in model lists, pickers, the Changes page
+or digests. Administrators see the worker and its providers, marked
+*private*, so that they can manage them, but their own requests do not use
+them. A hub this router itself works for never gets them.
+
+**Sharing.** The owner can offer the worker to everyone, when registering it
+or later. It stays private until an administrator approves the offer on the
+**Workers** tab. An approved worker is like one an administrator added, and
+appears in the next digest as a new provider. The approval covers the whole
+worker, including providers it shares later. The owner can make it private
+again at any time, and offering it again needs a new approval. An
+administrator can also stop sharing it. An administrator's own worker needs no
+approval.
+
+**Email.** Administrators are emailed when a user registers a worker or offers
+one, within about five minutes. It goes to the address on their Account page,
+even if they get no digests, and needs `LLAMA_ROUTER_SMTP_HOST`. News is kept
+until an email could be sent; the Workers tab always shows what waits for
+approval.
+
+**Limits on keys still apply.** For example, a key limited to local providers
+can't use a cloud provider of the owner's worker.
+
+**Accounts.** Deleting a user removes their workers. Sending an account back
+to waiting for approval disables them until an administrator enables them.
+
+A worker's visibility is `providers.private_to_user_id` (NULL: everyone),
+which providers it shares one by one inherit. The routing table keeps the
+public candidates apart from each user's private ones (`RoutingTable.view`),
+so code that does not say who is asking sees only public ones.
+
 ## Choosing which providers a hub may use
 
 By default a worker serves every provider its router has. The worker's

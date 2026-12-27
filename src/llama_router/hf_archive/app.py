@@ -403,11 +403,13 @@ async def _model_api(request: Request, archive: Archive, parts: list[str]) -> Re
 
 def _only_reads(parts: list[str]) -> bool:
     """Whether a POST is the one kind that asks and changes nothing:
-    ``/api/datasets/<repo>/paths-info/<revision>``."""
+    ``/api/datasets/<owner>/<name>/paths-info/<revision>``. By position, since
+    a repository can be called "paths-info" too."""
     return (
         parts[0] == "api"
         and parts[1:2] in (["datasets"], ["spaces"])
-        and "paths-info" in parts[3:5]
+        and len(parts) > 5
+        and parts[4] == "paths-info"
     )
 
 

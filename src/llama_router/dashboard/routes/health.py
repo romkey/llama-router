@@ -65,7 +65,8 @@ async def metrics() -> PlainTextResponse:
 async def health():
     """Health check endpoint for container orchestrators."""
     pm = deps.get_pm()
-    infos = await pm.list_provider_infos()
+    # Answered without signing in: users' private workers are not counted.
+    infos = [i for i in await pm.list_provider_infos() if i.provider.visible_to(None)]
     online = sum(1 for i in infos if i.provider.status.value != "offline")
     return JSONResponse(
         {

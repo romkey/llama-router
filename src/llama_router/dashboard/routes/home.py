@@ -13,13 +13,14 @@ from fastapi.responses import (
 
 from ...cloud_presets import PRESETS
 from ...config import settings
+from ...database import Database
 from ...key_lifecycle import (
     holds_by_default,
     renewal_mode,
     renewal_period,
     with_status,
 )
-from ...models import RequestLog
+from ...models import ProviderInfo, RequestLog
 from ...router import (
     ENDPOINT_PROTOCOLS,
 )
@@ -29,6 +30,8 @@ from ..form_values import _utc_day_start
 from ..model_groups import group_rows
 from ..pages import (
     _log_count,
+    _may_see,
+    _person_id,
     _prune_completed,
     merge_dash_template_ctx,
     template_auth_ctx,
@@ -38,18 +41,38 @@ from .benchmarks import _active_benchmarks, _active_fill_benchmarks
 from .providers import _ADD_FORM_COOKIE, _add_provider_prefill, _clear_add_form
 from .pulls import _active_pulls
 from .routing import _DEFAULT_EXPLAIN_ENDPOINT
-from .workers import _worker_rows
+from .workers import worker_rows
 
 router = APIRouter()
+
+
+async def _private_owners(db: Database, infos: list[ProviderInfo]) -> dict[int, str]:
+    """User id -> name, for the owners of the private providers in *infos*."""
+    ids = {i.provider.private_to_user_id for i in infos} - {None}
+    if not ids:
+        return {}
+    return {
+        int(u["id"]): str(u["username"])
+        for u in await db.list_dashboard_users()
+        if u["id"] in ids
+    }
 
 
 @router.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
     pm = deps.get_pm()
     db = deps.get_db()
-    infos = await pm.list_provider_infos()
-    all_models = await db.list_all_models()
-    all_benchmarks = await db.get_all_benchmarks()
+    everything = await pm.list_provider_infos()
+    # What the user can use; the provider list also shows admins the workers
+    # private to other users.
+    person = _person_id(request)
+    infos = [i for i in everything if i.provider.visible_to(person)]
+    listed = [i for i in everything if _may_see(request, i.provider)]
+    all_models = await db.list_all_models(user_id=person)
+    usable = {i.provider.id for i in infos}
+    all_benchmarks = [
+        b for b in await db.get_all_benchmarks() if int(b["provider_id"]) in usable
+    ]
     dash = template_auth_ctx(request)
     read_only = dash["read_only"]
 
@@ -69,7 +92,11 @@ async def dashboard(request: Request):
     model_groups = group_rows(
         await db.list_model_groups(),
         group_router.table if group_router is not None else None,
-        {i.provider.id: i.provider.name for i in infos if i.provider.id is not None},
+        {
+            i.provider.id: i.provider.name
+            for i in infos
+            if i.provider.id is not None and i.provider.visible_to(None)
+        },
     )
 
     if read_only:
@@ -166,7 +193,7 @@ async def dashboard(request: Request):
         }
         routing_summary = _routing_summary(pm)
 
-        workers = await _worker_rows(db, pm)
+        workers = await worker_rows(db, pm)
         worker_link_status = await deps.get_worker_link().status()
 
     log_page = 1
@@ -195,9 +222,10 @@ async def dashboard(request: Request):
         merge_dash_template_ctx(
             request,
             {
-                "providers": infos,
+                "providers": listed,
+                "private_owners": await _private_owners(db, listed),
                 "providers_seed": [
-                    _provider_status_payload(i, admin=not read_only) for i in infos
+                    _provider_status_payload(i, admin=not read_only) for i in listed
                 ],
                 "cloud_presets": [p.to_dict() for p in PRESETS],
                 "hf_models_dir": settings.hf_models_dir,
@@ -216,7 +244,7 @@ async def dashboard(request: Request):
                             "models": sorted({m.name for m in i.models}),
                         }
                         for i in infos
-                        if i.provider.id is not None
+                        if i.provider.id is not None and i.provider.visible_to(None)
                     ],
                     "groups": {
                         str(g["id"]): {"name": g["name"], "members": g["members"]}
@@ -310,8 +338,8 @@ async def api_status(request: Request):
     db = deps.get_db()
     dash_user = getattr(request.state, "dashboard_user", None)
     admin_payload = dash_user is not None and dash_user.is_admin
-    infos = await pm.list_provider_infos()
-    all_models = await db.list_all_models()
+    infos = [i for i in await pm.list_provider_infos() if _may_see(request, i.provider)]
+    all_models = await db.list_all_models(user_id=_person_id(request))
     log_total = 0
     if admin_payload:
         log_total = await _log_count(db)
@@ -362,7 +390,7 @@ async def api_status(request: Request):
         "active_benchmarks": active_benchmarks,
     }
     if admin_payload:
-        payload["workers"] = await _worker_rows(db, pm)
+        payload["workers"] = await worker_rows(db, pm)
         payload["worker_link"] = await deps.get_worker_link().status()
     return JSONResponse(payload)
 

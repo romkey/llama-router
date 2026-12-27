@@ -13,8 +13,14 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel
 
-from ... import router_identity
+from ... import audit, router_identity
 from ...config import settings
+from ...models import (
+    SHARING_APPROVED,
+    SHARING_DECLINED,
+    SHARING_PRIVATE,
+    SHARING_REQUESTED,
+)
 from ...worker_link.hub import (
     generate_worker_token,
     worker_token_expired,
@@ -44,9 +50,12 @@ def _iso(value: Any) -> str | None:
     return str(value)
 
 
-async def _worker_rows(db: Any, pm: Any) -> list[dict[str, Any]]:
+async def worker_rows(
+    db: Any, pm: Any, *, owner_user_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Every worker for the dashboard, or only those a user registered."""
     out: list[dict[str, Any]] = []
-    for w in await db.list_workers():
+    for w in await db.list_workers(owner_user_id):
         pid = w["provider_id"]
         conn = pm.worker_hub.get(pid) if pid is not None else None
         live = conn.summary() if conn is not None and not conn.closed else None
@@ -69,6 +78,11 @@ async def _worker_rows(db: Any, pm: Any) -> list[dict[str, Any]]:
                 "token_expired": worker_token_expired(w),
                 "provider_id": pid,
                 "enabled": w["enabled"],
+                "owner_user_id": w["owner_user_id"],
+                # Named even if the account is gone.
+                "owner": None if w["owner_user_id"] is None else w["owner"] or "?",
+                # Means something only for a worker with an owner.
+                "sharing": w["sharing"] if w["owner_user_id"] is not None else None,
                 "created_at": _iso(w["created_at"]),
                 "last_connected_at": _iso(w["last_connected_at"]),
                 "last_remote_addr": w["last_remote_addr"],
@@ -104,6 +118,10 @@ class WorkerRotateBody(BaseModel):
     expires_in_days: int | None = None
 
 
+class WorkerSharingBody(BaseModel):
+    approve: bool
+
+
 class WorkerEnabledBody(BaseModel):
     enabled: bool
 
@@ -119,14 +137,11 @@ class WorkerLinkBody(BaseModel):
 
 @router.get("/api/workers")
 async def api_list_workers():
-    return JSONResponse({"workers": await _worker_rows(deps.get_db(), deps.get_pm())})
+    return JSONResponse({"workers": await worker_rows(deps.get_db(), deps.get_pm())})
 
 
-@router.post("/api/workers")
-async def api_create_worker(request: Request, body: WorkerCreateBody):
-    db = deps.get_db()
-    pm = deps.get_pm()
-    name = body.name.strip().lower()
+def parse_worker_name(body: dict[str, Any]) -> str:
+    name = str(body.get("name") or "").strip().lower()
     if not _WORKER_NAME_RE.match(name):
         raise HTTPException(
             status_code=400,
@@ -134,12 +149,34 @@ async def api_create_worker(request: Request, body: WorkerCreateBody):
                 "Worker name must be 2-64 characters: letters, digits, '.', '_', '-'"
             ),
         )
+    return name
+
+
+def _env_example(hub_url: str, token: str) -> str:
+    return f"LLAMA_ROUTER_WORKER_HUB_URL={hub_url}\nLLAMA_ROUTER_WORKER_TOKEN={token}"
+
+
+async def issue_worker(
+    request: Request,
+    name: str,
+    expires_at: int | None,
+    *,
+    owner_user_id: int | None = None,
+    sharing: str = SHARING_PRIVATE,
+    notify_admins: bool = False,
+) -> dict[str, Any]:
+    """Create a worker, its provider and its token; what to show whoever
+    asked. With *owner_user_id* it is that user's alone unless *sharing* is
+    approved."""
+    db = deps.get_db()
     if await db.get_provider_by_name(name) is not None:
         raise HTTPException(
             status_code=409, detail=f"A provider named {name!r} already exists"
         )
-    expires_at = management_keys.expiry_from_days(body.expires_in_days)
-    provider = await pm.add_worker_provider(name)
+    provider = await deps.get_pm().add_worker_provider(
+        name,
+        private_to_user_id=None if sharing == SHARING_APPROVED else owner_user_id,
+    )
     token = generate_worker_token()
     worker_id = await db.create_worker(
         name,
@@ -147,72 +184,125 @@ async def api_create_worker(request: Request, body: WorkerCreateBody):
         worker_token_prefix(token),
         provider.require_id(),
         expires_at,
+        owner_user_id=owner_user_id,
+        sharing=sharing,
+        notify_admins=notify_admins,
     )
     hub_url = _hub_url_hint(request)
-    return JSONResponse(
-        {
-            "id": worker_id,
-            "name": name,
-            "provider_id": provider.id,
-            "token": token,
-            "token_expires_at": expires_at,
-            "hub_url": hub_url,
-            "env_example": (
-                f"LLAMA_ROUTER_WORKER_HUB_URL={hub_url}\n"
-                f"LLAMA_ROUTER_WORKER_TOKEN={token}"
-            ),
-        }
+    return {
+        "id": worker_id,
+        "name": name,
+        "provider_id": provider.id,
+        "token": token,
+        "token_expires_at": expires_at,
+        "hub_url": hub_url,
+        "env_example": _env_example(hub_url, token),
+    }
+
+
+async def rotate_worker(
+    request: Request, worker: dict[str, Any], expires_at: int | None
+) -> dict[str, Any]:
+    """Give *worker* a new token and disconnect whoever uses the old one."""
+    token = generate_worker_token()
+    await deps.get_db().set_worker_token(
+        worker["id"], worker_token_hash(token), worker_token_prefix(token), expires_at
     )
+    if worker["provider_id"] is not None:
+        await deps.get_pm().worker_hub.disconnect(
+            worker["provider_id"], CLOSE_REVOKED, "token rotated"
+        )
+    return {
+        "id": worker["id"],
+        "token": token,
+        "token_expires_at": expires_at,
+        "env_example": _env_example(_hub_url_hint(request), token),
+    }
+
+
+async def disable_worker(worker: dict[str, Any]) -> None:
+    await deps.get_db().set_worker_enabled(worker["id"], False)
+    if worker["provider_id"] is not None:
+        await deps.get_pm().worker_hub.disconnect(
+            worker["provider_id"], CLOSE_REVOKED, "worker disabled by hub admin"
+        )
+
+
+async def delete_worker(worker: dict[str, Any]) -> None:
+    """Remove *worker*, its provider and the providers it shares."""
+    if worker["provider_id"] is not None:
+        await deps.get_pm().remove_provider(worker["provider_id"])
+    await deps.get_db().delete_worker(worker["id"])
+
+
+@router.post("/api/workers")
+async def api_create_worker(request: Request, body: WorkerCreateBody):
+    name = parse_worker_name({"name": body.name})
+    expires_at = management_keys.expiry_from_days(body.expires_in_days)
+    return JSONResponse(await issue_worker(request, name, expires_at))
 
 
 @router.post("/api/workers/{worker_id}/rotate")
-async def api_rotate_worker_token(worker_id: int, body: WorkerRotateBody | None = None):
-    db = deps.get_db()
-    pm = deps.get_pm()
-    worker = await db.get_worker(worker_id)
+async def api_rotate_worker_token(
+    request: Request, worker_id: int, body: WorkerRotateBody | None = None
+):
+    worker = await deps.get_db().get_worker(worker_id)
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
     expires_at = management_keys.expiry_from_days(
         body.expires_in_days if body else None
     )
-    token = generate_worker_token()
-    await db.set_worker_token(
-        worker_id, worker_token_hash(token), worker_token_prefix(token), expires_at
-    )
-    if worker["provider_id"] is not None:
-        await pm.worker_hub.disconnect(
-            worker["provider_id"], CLOSE_REVOKED, "token rotated"
+    return JSONResponse(await rotate_worker(request, worker, expires_at))
+
+
+@router.post("/api/workers/{worker_id}/sharing")
+async def api_set_worker_sharing(
+    request: Request, worker_id: int, body: WorkerSharingBody
+) -> JSONResponse:
+    """Decide on a worker its owner offers to everyone. Declining one that
+    was approved makes it private to its owner again."""
+    worker = await deps.get_db().get_worker(worker_id)
+    if not worker:
+        raise HTTPException(status_code=404, detail="Worker not found")
+    if body.approve:
+        sharing, expected = SHARING_APPROVED, (SHARING_REQUESTED, SHARING_DECLINED)
+    else:
+        sharing, expected = SHARING_DECLINED, (SHARING_REQUESTED, SHARING_APPROVED)
+    if worker["owner_user_id"] is None or not await deps.get_pm().set_worker_sharing(
+        worker, sharing, expected=expected
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The owner is not offering this worker, or it was already decided",
         )
-    return JSONResponse(
-        {"id": worker_id, "token": token, "token_expires_at": expires_at}
+    await audit.record(
+        request,
+        "worker.sharing",
+        ("worker", worker_id),
+        audit.changes(worker, {"sharing": sharing}),
     )
+    return JSONResponse({"id": worker_id, "sharing": sharing})
 
 
 @router.post("/api/workers/{worker_id}/enabled")
 async def api_set_worker_enabled(worker_id: int, body: WorkerEnabledBody):
     db = deps.get_db()
-    pm = deps.get_pm()
     worker = await db.get_worker(worker_id)
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
-    await db.set_worker_enabled(worker_id, body.enabled)
-    if not body.enabled and worker["provider_id"] is not None:
-        await pm.worker_hub.disconnect(
-            worker["provider_id"], CLOSE_REVOKED, "worker disabled by hub admin"
-        )
+    if body.enabled:
+        await db.set_worker_enabled(worker_id, True)
+    else:
+        await disable_worker(worker)
     return JSONResponse({"id": worker_id, "enabled": body.enabled})
 
 
 @router.delete("/api/workers/{worker_id}")
 async def api_delete_worker(worker_id: int):
-    db = deps.get_db()
-    pm = deps.get_pm()
-    worker = await db.get_worker(worker_id)
+    worker = await deps.get_db().get_worker(worker_id)
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
-    if worker["provider_id"] is not None:
-        await pm.remove_provider(worker["provider_id"])
-    await db.delete_worker(worker_id)
+    await delete_worker(worker)
     return JSONResponse({"deleted": worker_id})
 
 
@@ -239,6 +329,8 @@ async def _hub_provider_rows(db: Any) -> list[dict[str, Any]]:
             "hub_shared": p.hub_shared,
         }
         for p in await db.list_providers()
+        # A user's private worker is never passed on to a hub.
+        if p.private_to_user_id is None
     ]
 
 
@@ -253,7 +345,7 @@ async def api_set_hub_providers(body: HubProvidersBody):
     """Share exactly *provider_ids* with the hub; every other provider is
     kept from it. Takes effect on the hub's next request and model listing."""
     db = deps.get_db()
-    known = {p.id for p in await db.list_providers()}
+    known = {p.id for p in await db.list_providers() if p.private_to_user_id is None}
     unknown = sorted(set(body.provider_ids) - known)
     if unknown:
         raise HTTPException(status_code=400, detail=f"unknown provider ids {unknown}")
