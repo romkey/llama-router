@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
-from pathlib import Path
 
 import httpx
 import pytest
 
-from llama_router.config import settings
-from llama_router.dashboard import deps
 from llama_router.dashboard.auth_core import AUTH_COOKIE, hash_password, sign_session
 from llama_router.database import Database
 from llama_router.models import ProviderProtocol
 from llama_router.provider_secrets import session_signing_key
-from llama_router.registry_cache.cache import BlobCache
 
 
 class _Navigation(HTMLParser):
@@ -46,18 +42,11 @@ class _Navigation(HTMLParser):
 
 
 @pytest.mark.parametrize("role", ["admin", "viewer"])
-@pytest.mark.parametrize("cache_state", ["absent", "enabled", "disabled"])
 async def test_navigation_stays_consistent_across_pages(
     dash_client: tuple[httpx.AsyncClient, Database],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
     role: str,
-    cache_state: str,
 ) -> None:
     client, db = dash_client
-    monkeypatch.setattr(settings, "cache_enabled", cache_state == "enabled")
-    cache = None if cache_state == "absent" else BlobCache(str(tmp_path / "cache"))
-    monkeypatch.setattr(deps, "_blob_cache", cache)
     user_id = await db.create_dashboard_user(
         "test-user", hash_password("test-password"), role == "admin"
     )
@@ -69,8 +58,6 @@ async def test_navigation_stays_consistent_across_pages(
     if role != "viewer":
         pages.extend(["/users", "/audit"])
         expected.extend(["/#workers-pane", "/#log-pane"])
-        if cache is not None:
-            expected.append("/#cache-pane")
         expected.extend(["/#keys-pane", "/#routing-pane", "/users", "/audit"])
     else:
         expected.append("/#log-pane")

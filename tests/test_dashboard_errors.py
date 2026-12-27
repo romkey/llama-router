@@ -117,6 +117,7 @@ async def test_failed_address_edit_goes_back_to_the_provider(
         ("/api/benchmark", b"{}"),
         ("/api/benchmark", b'{"provider_id": "x", "model": "m"}'),
         ("/api/pull", b'{"model": "m", "provider_id": "x"}'),
+        ("/api/pull", b'{"model": "m"}'),  # one provider at a time
     ],
 )
 async def test_bad_json_bodies_are_400(

@@ -173,7 +173,6 @@ _NON_ADMIN_FORBIDDEN_PREFIXES = (
     "/api/management-keys",
     "/api/workers",
     "/api/worker-link",
-    "/api/cache",
     "/api/fallbacks",
     "/api/pulls",
     "/api/auth/allow-unauthenticated",

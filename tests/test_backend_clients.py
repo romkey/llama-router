@@ -175,7 +175,7 @@ async def test_ollama_stream_errors_raise(method: str) -> None:
     await c.close()
 
 
-async def test_ollama_pull_rewrites_for_cache_and_reports_progress() -> None:
+async def test_ollama_pull_reports_progress() -> None:
     lines = [
         {"status": "pulling manifest"},
         {"status": "downloading", "total": 100, "completed": 50},
@@ -186,24 +186,11 @@ async def test_ollama_pull_rewrites_for_cache_and_reports_progress() -> None:
     rec = Recorder({"/api/pull": httpx.Response(200, content=payload)})
     c = OllamaClient("http://o", transport=rec.transport)
     seen: list[dict[str, Any]] = []
-    final = await c.pull_model("llama3", "http://cache:9000/", seen.append)
+    final = await c.pull_model("llama3", seen.append)
     assert final == {"status": "success"}
     sent = json.loads(rec.requests[0].content)
-    assert sent == {
-        "model": "cache:9000/library/llama3",
-        "stream": True,
-        "insecure": True,
-    }
+    assert sent == {"model": "llama3", "stream": True}
     assert [s.get("percent") for s in seen] == [None, 50, 100, None]
-
-    await c.pull_model("org/m@sha256:x", "http://cache:9000")
-    assert json.loads(rec.requests[1].content)["model"] == "cache:9000/org/m"
-    await c.pull_model("plain")
-    assert json.loads(rec.requests[2].content) == {
-        "model": "plain",
-        "stream": True,
-        "insecure": False,
-    }
     await c.close()
 
 

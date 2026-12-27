@@ -17,14 +17,13 @@ FROM python:3.14-slim-trixie AS base
 # the production image deliberately carries no network tools (curl, wget,
 # nc, dig, ping...) for an attacker to use. The dev stage adds them.
 
-# Everything the app keeps (database, registry cache, Hugging Face cache and
-# downloads) lives on the /app/data volume.
+# Everything the app keeps (database, Hugging Face cache and downloads)
+# lives on the /app/data volume.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_PROJECT_ENVIRONMENT=/venv \
     PATH=/venv/bin:$PATH \
     LLAMA_ROUTER_DATABASE_PATH=/app/data/llama_router.db \
-    LLAMA_ROUTER_CACHE_DIR=/app/data/model_cache \
     LLAMA_ROUTER_HF_MODELS_DIR=/app/data/hf_models \
     HF_HOME=/app/data/hf \
     HF_HUB_DISABLE_UPDATE_CHECK=1
@@ -63,7 +62,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --all-extras
-EXPOSE 80 8080 9200 11434
+EXPOSE 80 8080 11434
 CMD ["python", "-m", "llama_router"]
 
 FROM base AS production
@@ -75,5 +74,5 @@ RUN groupadd --system --gid 10001 app \
  && chown 10001:10001 /app/data
 COPY --from=build /venv /venv
 USER 10001:10001
-EXPOSE 80 8080 9200 11434
+EXPOSE 80 8080 11434
 CMD ["llama-router"]

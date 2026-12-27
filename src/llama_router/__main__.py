@@ -1,4 +1,4 @@
-"""Entrypoint: runs the dashboard, Ollama API, OpenAI API, and cache servers."""
+"""Entrypoint: runs the dashboard, Ollama API and OpenAI API servers."""
 
 from __future__ import annotations
 
@@ -248,43 +248,12 @@ async def _serve(db: Database) -> int:
         _Server(lcpp_config),
     ]
 
-    cache_blob_cache = None
-    if settings.cache_enabled:
-        from .registry_cache.app import app as cache_app
-        from .registry_cache.app import init_cache
-        from .registry_cache.cache import BlobCache
-
-        cache_blob_cache = BlobCache(
-            settings.cache_dir,
-            settings.cache_manifest_ttl_hours,
-            settings.cache_max_bytes,
-        )
-        init_cache(cache_blob_cache)
-        dash_deps.init_cache(cache_blob_cache)
-
-        cache_config = uvicorn.Config(
-            cache_app,
-            host=settings.cache_host,
-            port=settings.cache_port,
-            log_level="info",
-        )
-        servers.append(_Server(cache_config))
-        logger.info(
-            "Starting llama-router: dashboard on :%d, Ollama API on :%d, "
-            "OpenAI API on :%d, registry cache on :%d",
-            settings.dashboard_port,
-            settings.api_port,
-            settings.llamacpp_port,
-            settings.cache_port,
-        )
-    else:
-        logger.info(
-            "Starting llama-router: dashboard on :%d, Ollama API on :%d, "
-            "OpenAI API on :%d (cache disabled)",
-            settings.dashboard_port,
-            settings.api_port,
-            settings.llamacpp_port,
-        )
+    logger.info(
+        "Starting llama-router: dashboard on :%d, Ollama API on :%d, OpenAI API on :%d",
+        settings.dashboard_port,
+        settings.api_port,
+        settings.llamacpp_port,
+    )
 
     if settings.api_on_dashboard_port:
         logger.info(

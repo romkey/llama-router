@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import json
@@ -21,7 +20,6 @@ from fastapi.responses import (
 
 from ... import audit
 from ...cloud_presets import get_preset
-from ...config import settings
 from ...httpx_errors import describe_httpx_error
 from ...models import ProviderProtocol
 from ...probe import FAMILY_LABELS, BlockedAddressError, probe_url
@@ -97,26 +95,20 @@ async def api_delete_price(provider_id: int, price_id: int):
 @router.get("/providers/{provider_id}", response_class=HTMLResponse)
 async def provider_detail(request: Request, provider_id: int):
     pm = deps.get_pm()
-    db = deps.get_db()
     info = await pm.get_provider_info(provider_id)
     if not info:
         raise HTTPException(status_code=404, detail="Provider not found")
 
     local_names = {m.name for m in info.models}
-    all_models = await db.list_all_models()
-    missing_models = [m for m in all_models if m["name"] not in local_names]
-
-    cache = deps.get_cache()
-    cached_models: set[str] = set()
-    cached_only_models: list[dict] = []
-    if cache:
-        cached_models = await asyncio.to_thread(cache.cached_models)
-        provider_and_missing_names = local_names | {m["name"] for m in missing_models}
-        for detail in await asyncio.to_thread(cache.cached_model_details):
-            if detail["name"] not in provider_and_missing_names:
-                total_size = sum(b["size"] for b in detail["blobs"])
-                cached_only_models.append({"name": detail["name"], "size": total_size})
-        cached_only_models.sort(key=lambda m: m["name"])
+    # Only what other Ollama providers have: Ollama cannot pull a cloud or
+    # llama.cpp provider's models.
+    elsewhere: dict[str, int | None] = {}
+    for other in await pm.list_provider_infos():
+        if other.provider.is_ollama:
+            for m in other.models:
+                if m.name not in local_names:
+                    elsewhere[m.name] = elsewhere.get(m.name) or m.size
+    missing_models = [{"name": n, "size": s} for n, s in sorted(elsewhere.items())]
 
     return templates.TemplateResponse(
         request,
@@ -128,12 +120,6 @@ async def provider_detail(request: Request, provider_id: int):
                 "extra_headers_text": format_extra_headers(info.provider.extra_headers),
                 "manual_models_text": "\n".join(info.provider.manual_models or []),
                 "missing_models": missing_models,
-                "cached_models": cached_models,
-                "cached_only_models": cached_only_models,
-                "cache_external_host_set": bool(
-                    (settings.cache_external_host or "").strip()
-                ),
-                "cache_enabled": settings.cache_enabled,
                 "family_labels": FAMILY_LABELS,
             },
         ),

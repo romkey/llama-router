@@ -56,7 +56,7 @@ def _prune_completed(store: dict[str, Any], max_age_seconds: float = 600) -> Non
 def _ollama_library_slug(model_name: str) -> str:
     """Extract an Ollama library slug from raw model names/URLs.
 
-    Handles cache/registry-prefixed names like
+    Handles registry-prefixed names like
     ``host:9200/library/llama3.2:latest`` by removing host and ``library/``
     prefix, then stripping tag/digest for a stable library page URL.
     """
@@ -165,7 +165,6 @@ def template_auth_ctx(request: Request) -> dict[str, Any]:
             "show_api_keys": False,
             "show_workers": False,
             "show_log": False,
-            "show_cache": False,
             "show_users_tab": False,
             "dash_user": None,
         }
@@ -175,7 +174,6 @@ def template_auth_ctx(request: Request) -> dict[str, Any]:
         "show_api_keys": adm,
         "show_workers": adm,
         "show_log": True,
-        "show_cache": adm,
         "show_users_tab": adm,
         "dash_user": user,
     }
@@ -184,7 +182,6 @@ def template_auth_ctx(request: Request) -> dict[str, Any]:
 def merge_dash_template_ctx(request: Request, ctx: dict[str, Any]) -> dict[str, Any]:
     merged = template_auth_ctx(request)
     merged.update(ctx)
-    merged["show_cache"] = merged["show_cache"] and deps.get_cache() is not None
     return merged
 
 
