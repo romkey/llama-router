@@ -479,7 +479,8 @@ class HealthChecks:
         """
         days = settings.request_log_retention_days
         audit_days = settings.audit_retention_days
-        if days <= 0 and audit_days <= 0:
+        change_days = settings.catalog_changes_retention_days
+        if days <= 0 and audit_days <= 0 and change_days <= 0:
             return 0
         now = time.monotonic()
         last = self._last_log_purge
@@ -494,6 +495,10 @@ class HealthChecks:
                 logger.info(
                     "Deleted %d audit entries older than %d days", gone, audit_days
                 )
+        if change_days > 0:
+            await self._db.delete_catalog_changes_before(
+                datetime.now(UTC) - timedelta(days=change_days)
+            )
         if days <= 0:
             return 0
         cutoff = datetime.now(UTC) - timedelta(days=days)

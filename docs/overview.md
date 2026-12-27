@@ -6,7 +6,7 @@
 :11434, OpenAI API :8080, Ollama registry cache :9200.
 **Talks to:** LLM backends over HTTP; SQLite by default (PostgreSQL or MySQL
 optional); other llama-routers over WebSocket worker links; Hugging Face;
-optionally Sentry and an OpenID Connect provider.
+optionally Sentry, an OpenID Connect provider and an SMTP server.
 
 ## Files
 
@@ -19,6 +19,8 @@ optionally Sentry and an OpenID Connect provider.
   `login.py`, `users.py`, `providers.py`, `workers.py`, ...); `pages.py` holds the templates and page context,
   `form_values.py` form parsing, `auth_core.py` passwords, session cookies and safe redirects.
 - `src/llama_router/metrics.py`: Prometheus text format for `GET /metrics`.
+- `src/llama_router/catalog_changes.py`, `catalog_digest.py`, `mailer.py`: finds and sums up provider and model
+  changes; the background task that records and emails them; SMTP. `dashboard/routes/changes.py` is the Changes page.
 - `src/llama_router/registry_cache/`: pull-through cache for Ollama pulls.
 - `src/llama_router/worker_link/`: hub and worker links.
 - `src/llama_router/router_identity.py`: router ID, loop guard (`X-Llama-Router-Path`).

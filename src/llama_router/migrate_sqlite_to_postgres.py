@@ -239,6 +239,9 @@ _TABLES: list[tuple[str, list[str]]] = [
             "daily_token_limit",
             "requests_per_minute",
             "daily_spend_cap_usd",
+            "digest_frequency",
+            "digest_email",
+            "digest_sent_through",
         ],
     ),
     (
@@ -339,12 +342,18 @@ _TABLES: list[tuple[str, list[str]]] = [
             "client_ip",
         ],
     ),
+    (
+        "catalog_changes",
+        ["id", "at", "kind", "provider_name", "previous_name", "model_name"],
+    ),
+    ("catalog_snapshot", ["id", "data"]),
     # Login proofs are intentionally not copied; sign in again after migration.
 ]
 
 # Tables with a PostgreSQL sequence on ``id`` (reset after copy).
 _SEQUENCE_TABLES = [
     "audit_log",
+    "catalog_changes",
     "providers",
     "workers",
     "provider_models",
