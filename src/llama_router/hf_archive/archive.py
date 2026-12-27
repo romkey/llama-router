@@ -59,6 +59,7 @@ class Archive:
         # (repo, commit, path, token) -> expires, for files the Hub would send
         self._readable: dict[tuple[str, str, str, str | None], float] = {}
         self._corrupt: dict[str, float] = {}  # oid -> expires
+        self.deleting: set[str] = set()  # models no download may start for
         self._running: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
     async def start(self) -> None:
@@ -76,7 +77,7 @@ class Archive:
         self._resolved.clear()
 
     def downloading(self, repo: str) -> bool:
-        return any(d.repo == repo for d in self._downloads.values())
+        return any(p[0] == repo for d in self._downloads.values() for p in d.places)
 
     def token_for(self, client_token: str | None) -> str | None:
         """The client's own token, else the archive's."""
@@ -353,6 +354,8 @@ class Archive:
     ) -> Download | None:
         """A running download of the file, or None if there is no room for it.
         Raises HubError if the Hub refuses."""
+        if snap.repo in self.deleting:
+            raise HubError(503, "This model is being deleted from the archive")
         token = self.token_for(client_token)
         while True:
             running = self._downloads.get(entry.oid)
@@ -375,6 +378,8 @@ class Archive:
                 entry.size,
             )
             return None
+        if snap.repo in self.deleting:
+            raise HubError(503, "This model is being deleted from the archive")
         if entry.oid in self._downloads:  # started while we looked at the disk
             return await self.download(snap, entry, client_token)
         started = Download(self.store, self.hub, snap.repo, snap.commit, entry, token)
