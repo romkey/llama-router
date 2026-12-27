@@ -51,15 +51,15 @@ _PASSED_HEADERS = (
 )
 
 
+def _header(value: str) -> str:
+    """Fit for a header: latin-1, on one line."""
+    return " ".join(value.encode("latin-1", "replace").decode("latin-1").split())
+
+
 def _error(exc: HubError) -> Response:
-    # Header values must be latin-1.
-    message = exc.message.encode("latin-1", "replace").decode("latin-1")
-    message = " ".join(message.split())
-    return PlainTextResponse(
-        exc.message,
-        status_code=exc.status,
-        headers={"X-Error-Message": message, **exc.headers},
-    )
+    headers = {k.lower(): _header(v) for k, v in exc.headers.items()}
+    headers.setdefault("x-error-message", _header(exc.message))
+    return PlainTextResponse(exc.message, status_code=exc.status, headers=headers)
 
 
 def _not_found(code: str, message: str, commit: str | None = None) -> Response:
@@ -163,31 +163,47 @@ async def _resolve_file(
     entry = snap.files.get(path)
     if entry is None:
         return _not_found("EntryNotFound", "Entry not found", snap.commit)
+    head = request.method == "HEAD"
     if await archive.archived(snap, entry):
+        if head:
+            return _head(revision, snap, entry)
         return _send_blob(request, archive, snap, entry)
+    older = await archive.fallback(repo, revision, path)
     try:
+        if head:
+            # Clients believe this reply about the file they then download, so
+            # find out now whether it can be had.
+            await archive.check_file(snap, entry, token, patient=older is None)
+            return _head(revision, snap, entry)
         await archive.check_access(snap, token)
-        if request.method == "HEAD":
-            return _head(snap, entry)
         return await _send_download(request, archive, snap, entry, token)
-    except HubError as exc:
-        older = await archive.fallback(repo, revision, path)
-        if older is None:
+    except (HubError, TimeoutError) as exc:
+        # The rest of a file begun earlier must not come from another version.
+        if older is None or "range" in request.headers:
             raise
         logger.info(
             "Serving archived %s %s from commit %s: %s",
             repo,
             path,
             older[0].commit[:12],
-            exc,
+            exc or "Hugging Face is slow to answer",
         )
+        if head:
+            return _head(revision, *older)
         return _send_blob(request, archive, *older)
 
 
-def _head(snap: Snapshot, entry: Entry) -> Response:
+def _head(revision: str, snap: Snapshot, entry: Entry) -> Response:
+    headers = _file_headers(snap, entry)
+    if revision != snap.commit:
+        # On to the exact version, so that the download, and any continuation
+        # of it, gets the file described here even if the branch moves. A
+        # relative address works behind any proxy; huggingface_hub follows it.
+        url = f"/{snap.repo}/resolve/{snap.commit}/{quote(entry.path)}"
+        return Response(status_code=307, headers={**headers, "Location": url})
     return Response(
         headers={
-            **_file_headers(snap, entry),
+            **headers,
             "Content-Length": str(entry.size),
             "Content-Type": "application/octet-stream",
         }
@@ -197,8 +213,16 @@ def _head(snap: Snapshot, entry: Entry) -> Response:
 def _send_blob(
     request: Request, archive: Archive, snap: Snapshot, entry: Entry
 ) -> Response:
-    if request.method == "HEAD":
-        return _head(snap, entry)
+    if archive.was_corrupt(entry):
+        # Ignores Range; see was_corrupt.
+        return StreamingResponse(
+            archive.store.read_blob(entry),
+            headers={
+                **_file_headers(snap, entry),
+                "Content-Length": str(entry.size),
+            },
+            media_type="application/octet-stream",
+        )
     return FileResponse(  # answers Range and If-Range
         archive.store.blob_path(entry.oid),
         media_type="application/octet-stream",
@@ -215,7 +239,7 @@ async def _send_download(
 ) -> Response:
     if_range = request.headers.get("if-range")
     wanted = None
-    if if_range in (None, entry.etag):
+    if if_range in (None, entry.etag) and not archive.was_corrupt(entry):
         try:
             wanted = parse_range(request.headers.get("range"), entry.size)
         except ValueError:
@@ -377,6 +401,16 @@ async def _model_api(request: Request, archive: Archive, parts: list[str]) -> Re
 # --- everything else --------------------------------------------------------------
 
 
+def _only_reads(parts: list[str]) -> bool:
+    """Whether a POST is the one kind that asks and changes nothing:
+    ``/api/datasets/<repo>/paths-info/<revision>``."""
+    return (
+        parts[0] == "api"
+        and parts[1:2] in (["datasets"], ["spaces"])
+        and "paths-info" in parts[3:5]
+    )
+
+
 async def _pass_on(request: Request, archive: Archive) -> Response:
     """Forward a read-only request to the Hub without keeping the answer."""
     raw = (request.scope.get("raw_path") or quote(request.url.path).encode()).decode(
@@ -385,6 +419,16 @@ async def _pass_on(request: Request, archive: Archive) -> Response:
     url = raw.partition("?")[0]
     if not url.startswith("/") or url.startswith("//"):
         return _not_found("EntryNotFound", "Not found")
+    parts = [s for p in _Path(request).parts for s in p.split("/")]
+    if "." in parts or ".." in parts:
+        return _not_found("EntryNotFound", "Not found")
+    if request.method == "POST" and not _only_reads(parts):
+        return _error(HubError(403, "The archive is read-only"))
+    # The archive's own token is for reading repositories. Anything else, such
+    # as "whoami", would tell clients about the account it belongs to.
+    token = client_token(request)
+    if parts[0] != "api" or parts[1:2] in (["models"], ["datasets"], ["spaces"]):
+        token = archive.token_for(token)
     if query := request.url.query:
         url = f"{url}?{query}"
     headers = {
@@ -396,7 +440,7 @@ async def _pass_on(request: Request, archive: Archive) -> Response:
     head = request.method == "HEAD"
     context = archive.hub.stream(
         url,
-        archive.token_for(client_token(request)),
+        token,
         method=request.method,
         headers=headers,
         content=body,
@@ -413,7 +457,9 @@ async def _pass_on(request: Request, archive: Archive) -> Response:
         if etag := resp.headers.get("x-linked-etag"):
             out["ETag"] = etag
         return Response(headers=out)
-    if resp.headers.get("content-type", "").startswith("application/json"):
+    # Only the Hub's own answers: a repository's JSON files stay as they are.
+    is_json = resp.headers.get("content-type", "").startswith("application/json")
+    if parts[0] == "api" and is_json:
         try:
             await resp.aread()
             data = resp.json()
@@ -441,7 +487,7 @@ async def _pass_on(request: Request, archive: Archive) -> Response:
 
 
 def _passed_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    return {k: v for k in _PASSED_HEADERS if (v := headers.get(k)) is not None}
+    return {k: _header(v) for k in _PASSED_HEADERS if (v := headers.get(k)) is not None}
 
 
 async def _handle(request: Request) -> Response:
