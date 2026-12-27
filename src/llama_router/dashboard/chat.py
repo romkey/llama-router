@@ -44,9 +44,9 @@ from ..router import Router, RoutingPreferences
 from ..routing_table import RoutingTable, alias_groups
 from ..spend import RESERVATION_STATE, cap_reached, tracker_for
 from ..v1_client import get_v1_client
-from . import deps, management_keys
+from . import deps
 from .my_keys import self_service_defaults
-from .pages import _is_admin, dash_page_ctx, templates
+from .pages import _is_admin, _person_id, dash_page_ctx, templates
 
 router = APIRouter()
 
@@ -70,15 +70,6 @@ def _user_id(request: Request) -> int | None:
     return user.id if user is not None else None
 
 
-def _group_owner(request: Request) -> int | None:
-    """The signed-in person whose private model groups chat may use; not a
-    management key, whose id is not a user's."""
-    user = getattr(request.state, "dashboard_user", None)
-    if user is None or user.auth_source == management_keys.AUTH_SOURCE:
-        return None
-    return int(user.id)
-
-
 @router.get("/chat", response_class=HTMLResponse)
 async def chat_page(request: Request) -> Response:
     """Chat with a model on a provider."""
@@ -96,7 +87,7 @@ async def _preferences(db: Database, request: Request) -> RoutingPreferences | N
     set one a non-admin chats on local providers only (and not at all when
     the defaults allow cloud providers only).
     """
-    owner = _group_owner(request)
+    owner = _person_id(request)
     if _is_admin(request):
         return None if owner is None else RoutingPreferences(owner_user_id=owner)
     defaults = await self_service_defaults(db)
@@ -116,9 +107,10 @@ def _allowed(provider: Provider, prefs: RoutingPreferences | None) -> bool:
     return prefs is None or prefs.locality in (None, provider.locality)
 
 
-async def _table() -> RoutingTable | None:
+async def _table(user_id: int | None) -> RoutingTable | None:
+    """The routing table as *user_id* sees it."""
     rt = deps.get_pm().router
-    return await rt.current_table() if rt is not None else None
+    return (await rt.current_table()).view(user_id) if rt is not None else None
 
 
 @router.get("/api/chat/targets")
@@ -136,7 +128,8 @@ async def chat_targets(request: Request) -> JSONResponse:
     for m in await db.get_all_provider_models():
         served.setdefault(m.provider_id, set()).add(m.name)
     aliases = alias_groups(await db.get_model_aliases())
-    table = await _table()
+    person = _person_id(request)
+    table = await _table(person)
     group_names = set(table.groups) if table is not None else set()
     groups: dict[int, set[str]] = {}
     if table is not None:
@@ -146,7 +139,7 @@ async def chat_targets(request: Request) -> JSONResponse:
                     groups.setdefault(c.provider_id, set()).add(name)
         # The user's private groups, by the names they gave them; each hides
         # a model or group of the same name, for them.
-        mine = table.user_groups.get(_group_owner(request) or -1, {})
+        mine = table.user_groups.get(person or -1, {})
         for name, key in mine.items():
             for path in PATHS.values():
                 for c in table.all_candidates.get((key, path), ()):
@@ -156,7 +149,7 @@ async def chat_targets(request: Request) -> JSONResponse:
     for p in await db.list_providers():
         if p.id is None or p.status == ProviderStatus.OFFLINE:
             continue
-        if not _allowed(p, prefs):
+        if not p.visible_to(person) or not _allowed(p, prefs):
             continue
         # A group hides a model or alias of the same name.
         models = served.get(p.id, set()) - group_names
@@ -250,8 +243,9 @@ async def _target(
         raise HTTPException(
             status_code=400, detail="provider_id must be a number"
         ) from exc
+    person = prefs.owner_user_id if prefs else None
     provider = await db.get_provider(pid)
-    if provider is None:
+    if provider is None or not provider.visible_to(person):
         raise HTTPException(status_code=404, detail="provider not found")
     if not _allowed(provider, prefs):
         raise HTTPException(
@@ -259,13 +253,9 @@ async def _target(
             detail=f"{provider.name} is a {provider.locality} provider, "
             "which you may not use",
         )
-    table = await _table()
+    table = await _table(person)
     # The user's private group of this name, if any; otherwise the name.
-    key = (
-        table.resolve(prefs.owner_user_id if prefs else None, model)
-        if table is not None
-        else model
-    )
+    key = table.resolve(person, model) if table is not None else model
     # A group hides a model of the same name, as it does when routing.
     if table is None or (key == model and not table.is_group(model)):
         for m in await db.get_provider_models(pid):

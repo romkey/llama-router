@@ -57,7 +57,7 @@ from .key_access import (
     store_provider_access,
     with_access,
 )
-from .pages import dash_page_ctx, templates
+from .pages import _person_id, dash_page_ctx, templates
 from .routes.api_keys import usage_report, validate_pin_model_name
 
 router = APIRouter()
@@ -195,7 +195,9 @@ async def issue_my_key(request: Request) -> JSONResponse:
     # Limiting a key to some models only narrows it, so users may.
     access = await parse_access(db, body.get("allowed"))
     # So is limiting it to some providers: the key's locality still applies.
-    providers = await parse_provider_access(db, body.get("allowed_providers"))
+    providers = await parse_provider_access(
+        db, body.get("allowed_providers"), owner=owner
+    )
     plaintext, hashed = await new_api_key()
     key_id = await db.create_api_key(
         key_prefix=key_prefix(plaintext),
@@ -265,13 +267,19 @@ async def allowable_models(request: Request) -> JSONResponse:
     and the API Keys tab."""
     _owner_or_admin(request)
     db = deps.get_db()
-    served = await db.get_all_provider_models()
+    person = _person_id(request)
+    providers = {
+        p.id: p
+        for p in await db.list_providers()
+        if p.id is not None and p.visible_to(person)
+    }
+    served = [
+        m for m in await db.get_all_provider_models() if m.provider_id in providers
+    ]
     out = await allowable(db, [m.name for m in served])
-    providers = {p.id: p for p in await db.list_providers() if p.id is not None}
     serving: dict[str, set[int]] = {}
     for m in served:
-        if m.provider_id in providers:
-            serving.setdefault(m.name, set()).add(m.provider_id)
+        serving.setdefault(m.name, set()).add(m.provider_id)
     for g in out["groups"]:
         ids = set().union(*(serving.get(n, set()) for n in g["members"]))
         if ids:
@@ -280,7 +288,7 @@ async def allowable_models(request: Request) -> JSONResponse:
         name: [_provider_summary(providers[i]) for i in _by_name(ids, providers)]
         for name, ids in sorted(serving.items())
     }
-    # Every provider, for limiting a key to some of them.
+    # Every provider the user may use, for limiting a key to some of them.
     out["all_providers"] = [
         _provider_summary(providers[i]) for i in _by_name(set(providers), providers)
     ]
@@ -310,10 +318,15 @@ async def edit_my_key(request: Request, key_id: int) -> JSONResponse:
     body = await deps.json_body(request)
     edits = key_edits(body, OWNER_KEY_FIELDS)
     db = deps.get_db()
+    before = await db.get_api_key(key_id, owner_user_id=owner)
+    if before is None:
+        raise HTTPException(status_code=404, detail="API key not found")
     await _only_tighter(db, key_id, owner, edits)
     access = await parse_access(db, body["allowed"]) if "allowed" in body else None
     providers = (
-        await parse_provider_access(db, body["allowed_providers"])
+        await parse_provider_access(
+            db, body["allowed_providers"], owner=owner, key_id=key_id
+        )
         if "allowed_providers" in body
         else None
     )
@@ -322,7 +335,6 @@ async def edit_my_key(request: Request, key_id: int) -> JSONResponse:
         if "expires_at" in body
         else None
     )
-    before = await db.get_api_key(key_id, owner_user_id=owner)
     if not await db.update_api_key(key_id, edits, owner_user_id=owner):
         raise HTTPException(status_code=404, detail="API key not found")
     if "expires_at" in body:
@@ -423,13 +435,14 @@ async def set_my_key_pin(request: Request, key_id: int) -> JSONResponse:
     the provider for this key. Only a model the key may use and a provider
     inside the key's locality can be pinned; the key's locality and model
     limits are an administrator's, so a pin can't widen them."""
-    key = await _own_key(_owner_id(request), key_id)
+    owner = _owner_id(request)
+    key = await _own_key(owner, key_id)
     body = await deps.json_body(request)
     model_name = validate_pin_model_name(body.get("model_name"))
     provider_id = _provider_id(body.get("provider_id"))
     db = deps.get_db()
     provider = await db.get_provider(provider_id)
-    if provider is None:
+    if provider is None or not provider.visible_to(owner):
         raise HTTPException(status_code=400, detail="Provider not found")
     locality = key.get("locality")
     if locality is not None and provider.locality != locality:

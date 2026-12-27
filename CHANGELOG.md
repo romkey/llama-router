@@ -9,6 +9,15 @@ described in their git tags and GitHub Releases.
 
 ### Added
 
+- **Your own workers**: users who are not administrators can connect their
+  llama-router to a hub on the new My workers page (`/my-workers`). Its
+  providers and models are theirs alone: only their API keys and chats can use
+  them, and other users don't see them. The owner can offer a worker to
+  everyone, which takes an administrator's approval on the Workers tab, and
+  take it back at any time. Administrators are emailed about new workers and
+  offers. Private workers are left out of the Changes page, digests and
+  `/health`. A user may register `LLAMA_ROUTER_MAX_WORKERS_PER_USER` workers
+  (default 5).
 - **Changes page and email digests**: the router records providers and models
   that are added, removed or renamed, and the new Changes page (Tools menu,
   `GET /api/changes`) shows them by day or by week, back through earlier

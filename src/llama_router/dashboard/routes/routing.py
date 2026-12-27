@@ -19,13 +19,13 @@ from ...router import (
 from ...routing_table import DEFAULT_MODE
 from .. import deps, management_keys
 from ..form_values import _key_locality, _tristate
-from ..pages import _is_admin
+from ..pages import _hidden_provider_ids, _is_admin
 
 router = APIRouter()
 
 
 @router.get("/api/routing-table")
-async def api_routing_table():
+async def api_routing_table(request: Request):
     """The current routing table: candidates, scores and order per mode."""
     pm = deps.get_pm()
     rt = pm.router
@@ -33,10 +33,17 @@ async def api_routing_table():
         raise HTTPException(status_code=503, detail="router not running")
     table = rt.table or await rt.rebuild()
     out = table.to_dict()
-    out["outages"] = pm.stats.outages.active()
+    hidden = await _hidden_provider_ids(request)
+    out["outages"] = [
+        o for o in pm.stats.outages.active() if o["provider_id"] not in hidden
+    ]
+    affinity = rt.affinity.stats()
+    affinity["per_provider"] = {
+        pid: n for pid, n in affinity["per_provider"].items() if pid not in hidden
+    }
     out["session_affinity"] = {
         "enabled_by_default": rt.session_affinity_default,
-        **rt.affinity.stats(),
+        **affinity,
     }
     return JSONResponse(out)
 

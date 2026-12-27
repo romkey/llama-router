@@ -41,12 +41,13 @@ class ProviderRepository(Repository):
         worker_name: str | None = None,
         worker_parent_id: int | None = None,
         worker_remote_id: int | None = None,
+        private_to_user_id: int | None = None,
     ) -> Provider:
         """Create a provider. Addresses are added separately with add_address."""
         pid = await self._insert_get_id(
             "INSERT INTO providers (name, protocol, machine_type, gpu_type, "
-            "gpu_ram, worker_name, worker_parent_id, worker_remote_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "gpu_ram, worker_name, worker_parent_id, worker_remote_id, "
+            "private_to_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 name,
                 protocol.value,
@@ -56,6 +57,7 @@ class ProviderRepository(Repository):
                 worker_name,
                 worker_parent_id,
                 worker_remote_id,
+                private_to_user_id,
             ),
         )
         return Provider(
@@ -68,6 +70,7 @@ class ProviderRepository(Repository):
             worker_name=worker_name,
             worker_parent_id=worker_parent_id,
             worker_remote_id=worker_remote_id,
+            private_to_user_id=private_to_user_id,
         )
 
     async def list_worker_children(self, parent_id: int) -> list[Provider]:
@@ -217,7 +220,8 @@ class ProviderRepository(Repository):
         online = (ProviderStatus.BUSY.value, ProviderStatus.IDLE.value)
         before = (
             await self._select_one(
-                "SELECT name, status FROM providers WHERE id = ?", (provider_id,)
+                "SELECT name, status, private_to_user_id FROM providers WHERE id = ?",
+                (provider_id,),
             )
             if alerts.configured
             else None
@@ -231,7 +235,8 @@ class ProviderRepository(Repository):
             # Only a real transition matters to routing; health checks write
             # the same status every cycle.
             self._changed(CHANGE_STATUS)
-            if before is not None:
+            # Someone's own machine going to sleep is not the admins' outage.
+            if before is not None and before["private_to_user_id"] is None:
                 alerts.provider_status(
                     provider_id,
                     str(before["name"]),
@@ -398,15 +403,21 @@ class ProviderRepository(Repository):
         hub_only: bool = False,
         exclude_ids: Iterable[int] | None = None,
         only_id: int | None = None,
+        user_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Models of online providers, one row per name.
 
         With *hub_only*, only providers shared with the hub (see
         ``Provider.hub_shared``): what a hub sees through the worker link.
         Providers in *exclude_ids* are left out; with *only_id*, only that
-        provider's models are listed.
+        provider's models are listed. Private providers are left out, but for
+        *user_id*'s own.
         """
         shared = "AND p.hub_shared != 0" if hub_only else ""
+        shared += " AND (p.private_to_user_id IS NULL"
+        if user_id is not None and not hub_only:
+            shared += f" OR p.private_to_user_id = {int(user_id)}"
+        shared += ")"
         # Integers only, so they can go in the text.
         skip = sorted({int(i) for i in exclude_ids or ()})
         if skip:
@@ -477,6 +488,7 @@ def _row_to_provider(row: Mapping[str, Any]) -> Provider:
         max_concurrent=row.get("max_concurrent") or None,
         worker_parent_id=row["worker_parent_id"],
         worker_remote_id=row["worker_remote_id"],
+        private_to_user_id=row["private_to_user_id"],
     )
 
 

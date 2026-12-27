@@ -36,17 +36,24 @@ from ..form_values import (
     _tristate,
     _usd,
 )
-from ..pages import _provider_error, _provider_url, dash_page_ctx, templates
+from ..pages import (
+    _may_see,
+    _provider_error,
+    _provider_url,
+    dash_page_ctx,
+    templates,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
 @router.get("/api/providers/{provider_id}/prices")
-async def api_list_prices(provider_id: int):
+async def api_list_prices(request: Request, provider_id: int):
     """Prices set by hand, and how many models the provider's list prices."""
     db = deps.get_db()
-    if await db.get_provider(provider_id) is None:
+    provider = await db.get_provider(provider_id)
+    if provider is None or not _may_see(request, provider):
         raise HTTPException(status_code=404, detail="Provider not found")
     from ...pricing import listed_price
 
@@ -96,7 +103,7 @@ async def api_delete_price(provider_id: int, price_id: int):
 async def provider_detail(request: Request, provider_id: int):
     pm = deps.get_pm()
     info = await pm.get_provider_info(provider_id)
-    if not info:
+    if not info or not _may_see(request, info.provider):
         raise HTTPException(status_code=404, detail="Provider not found")
 
     local_names = {m.name for m in info.models}

@@ -662,8 +662,24 @@ class RoutingTable:
     private_labels: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Table key -> the user who owns that private group.
     private_owners: dict[str, int] = field(default_factory=dict)
+    # The same as private_labels without naming providers private to the
+    # group's owner, for users who opted in to a shared group.
+    shared_labels: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Private group table keys that something can serve now.
     private_reach: frozenset[str] = frozenset()
+    # User -> this table with the providers private to that user added. The
+    # table itself holds none of them, so code that never heard of private
+    # providers cannot route to one or show it.
+    views: dict[int, RoutingTable] = field(default_factory=dict)
+
+    def view(self, user_id: int | None) -> RoutingTable:
+        """The table as *user_id* sees it (None: nobody in particular)."""
+        return self if user_id is None else self.views.get(user_id, self)
+
+    def member_labels(self, key: str, user_id: int | None) -> tuple[str, ...]:
+        """Members of the private group filed under *key*, for *user_id*."""
+        mine = self.private_owners.get(key) == user_id
+        return (self.private_labels if mine else self.shared_labels).get(key, ())
 
     def is_group(self, name: str) -> bool:
         return name in self.groups
@@ -739,7 +755,7 @@ class RoutingTable:
                     "group": True,
                     "private": True,
                     "shared": self.private_owners.get(key) != owner_user_id,
-                    "members": list(self.private_labels.get(key, ())),
+                    "members": list(self.member_labels(key, owner_user_id)),
                 },
             }
             for name, key in sorted(mine.items())
@@ -981,6 +997,7 @@ class TableBase:
     user_groups: dict[int, dict[str, str]] = field(default_factory=dict)
     private_models: dict[str, tuple[str, ...]] = field(default_factory=dict)
     private_labels: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    shared_labels: dict[str, tuple[str, ...]] = field(default_factory=dict)
     private_owners: dict[str, int] = field(default_factory=dict)
 
 
@@ -1124,7 +1141,7 @@ def rescore(
         version=version,
         reasons=reasons,
         chains=base.chains,
-        chaos=base.chaos,
+        chaos=_visible_chaos(base, None),
         backend_names=base.backend_names,
         prices=base.prices,
         groups=base.groups,
@@ -1133,6 +1150,7 @@ def rescore(
         user_groups=base.user_groups,
         private_models=base.private_models,
         private_labels=base.private_labels,
+        shared_labels=base.shared_labels,
         private_owners=base.private_owners,
     )
     hot: dict[int, set[str]] = {}
@@ -1194,18 +1212,72 @@ def rescore(
         scored[id(c)] = new
         return new
 
-    for (model, path), cands in base.candidates.items():
+    viewers = {
+        p.private_to_user_id for p in base.providers if p.private_to_user_id is not None
+    }
+    # User -> the buckets holding a provider private to them.
+    own: dict[int, dict[tuple[str, str], tuple[Candidate, ...]]] = {
+        v: {} for v in viewers
+    }
+    for key, cands in base.candidates.items():
         bucket = tuple(x for x in (live(c) for c in cands) if x is not None)
-        if not bucket:
-            continue
-        table.all_candidates[(model, path)] = bucket
-        best_tier = min(c.tier for c in bucket)
-        usable = [c for c in bucket if c.tier == best_tier]
-        for mode in MODES:
-            table.ranked[(model, path, mode)] = _sorted(usable, mode)
+        if viewers:
+            for v in {c.provider.private_to_user_id for c in bucket}:
+                if v is not None:
+                    own[v][key] = tuple(c for c in bucket if c.provider.visible_to(v))
+            bucket = tuple(c for c in bucket if c.provider.visible_to(None))
+        _set_bucket(table, key, bucket)
+    _set_reach(table, base)
+    for v, buckets in own.items():
+        view = replace(
+            table,
+            all_candidates=dict(table.all_candidates),
+            ranked=dict(table.ranked),
+            ranked_by_locality={},
+            ranked_for_hub={},
+            ranked_for_providers={},
+            chaos=_visible_chaos(base, v),
+            views={},
+        )
+        for key, bucket in buckets.items():
+            _set_bucket(view, key, bucket)
+        _set_reach(view, base)
+        table.views[v] = view
 
+    table.built_at = time.time()
+    table.build_ms = (time.perf_counter() - started) * 1000
+    for view in table.views.values():
+        view.built_at, view.build_ms = table.built_at, table.build_ms
+    return table
+
+
+def _visible_chaos(
+    base: TableBase, user_id: int | None
+) -> dict[str | None, tuple[tuple[Provider, tuple[str, ...]], ...]]:
+    return {
+        protocol: tuple(e for e in entries if e[0].visible_to(user_id))
+        for protocol, entries in base.chaos.items()
+    }
+
+
+def _set_bucket(
+    table: RoutingTable, key: tuple[str, str], bucket: tuple[Candidate, ...]
+) -> None:
+    """File *bucket* under its (model, endpoint), ranked for every mode."""
+    if not bucket:
+        return
+    table.all_candidates[key] = bucket
+    best_tier = min(c.tier for c in bucket)
+    usable = [c for c in bucket if c.tier == best_tier]
+    for mode in MODES:
+        table.ranked[(*key, mode)] = _sorted(usable, mode)
+
+
+def _set_reach(table: RoutingTable, base: TableBase) -> None:
+    """Which groups the table's candidates can serve."""
     # Group name -> (served by any provider, served by one shared with the
     # hub), from the candidates rescoring kept.
+    table.group_reach = {}
     for g in base.groups:
         table.group_reach[g] = (False, False)
     for (model, _path), bucket in table.all_candidates.items():
@@ -1220,10 +1292,6 @@ def rescore(
             for model, _path in table.all_candidates
             if model in base.private_models
         )
-
-    table.built_at = time.time()
-    table.build_ms = (time.perf_counter() - started) * 1000
-    return table
 
 
 def _measured_ttft(
@@ -1294,7 +1362,7 @@ def _add_groups(
     warnings: list[str] = []
     if not inputs.groups:
         return warnings
-    names = {p.id: p.name for p in inputs.providers}
+    names = {p.id: p.name for p in inputs.providers if p.visible_to(None)}
     group_names = {g.name for g in inputs.groups}
     model_buckets: dict[str, list[str]] = {}
     for model, path in grouped:
@@ -1308,10 +1376,15 @@ def _add_groups(
             for m in g.members
         )
         if g.name in model_buckets:
-            warnings.append(
-                f"model group {g.name} hides a model of the same name; "
-                "requests for that name go to the group"
-            )
+            if any(
+                c.provider.visible_to(None)
+                for path in model_buckets[g.name]
+                for c in grouped[(g.name, path)]
+            ):
+                warnings.append(
+                    f"model group {g.name} hides a model of the same name; "
+                    "requests for that name go to the group"
+                )
             for path in model_buckets[g.name]:
                 del grouped[(g.name, path)]
         merged: dict[str, list[Candidate]] = {}
@@ -1350,7 +1423,18 @@ def _add_user_groups(
     """
     if not inputs.user_groups:
         return
-    names = {p.id: p.name for p in inputs.providers}
+    by_id = {p.id: p for p in inputs.providers}
+
+    def labels(g: ModelGroup, viewer: int | None) -> tuple[str, ...]:
+        out = []
+        for m in g.members:
+            p = by_id.get(m.provider_id) if m.provider_id is not None else None
+            shown = p.name if p is not None and p.visible_to(viewer) else "?"
+            out.append(
+                member_label(m.model_name, None if m.provider_id is None else shown)
+            )
+        return tuple(out)
+
     model_buckets: dict[str, list[str]] = {}
     for model, path in grouped:
         if model not in table.groups:
@@ -1364,13 +1448,8 @@ def _add_user_groups(
         table.private_models[key] = tuple(
             dict.fromkeys(m.model_name for m in g.members)
         )
-        table.private_labels[key] = tuple(
-            member_label(
-                m.model_name,
-                None if m.provider_id is None else names.get(m.provider_id, "?"),
-            )
-            for m in g.members
-        )
+        table.private_labels[key] = labels(g, g.owner_user_id)
+        table.shared_labels[key] = labels(g, None)
         merged: dict[str, list[Candidate]] = {}
         for m in g.members:
             for path in model_buckets.get(m.model_name, ()):

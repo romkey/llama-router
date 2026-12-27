@@ -44,11 +44,14 @@ async def ps(request: Request) -> JSONResponse:
     infos = await pm.list_provider_infos()
     hub = from_hub(request)
     only = hub_provider(request)
+    owner = prefs.owner_user_id if prefs and not hub else None
     running = []
     for info in infos:
         if hub and not pm.shares_with_hub(info.provider):
             continue
         if only is not None and info.provider.id != only:
+            continue
+        if not info.provider.visible_to(owner):
             continue
         if info.active_requests > 0:
             for m in info.models:
