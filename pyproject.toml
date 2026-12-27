@@ -125,7 +125,6 @@ module = [
   "tests.test_provider_api_key",
   "tests.test_provider_detail_page",
   "tests.test_provider_health",
-  "tests.test_registry_cache",
   "tests.test_request_latency",
   "tests.test_router",
   "tests.test_routing_explain",

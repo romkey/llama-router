@@ -63,7 +63,6 @@ def test_password_hash_roundtrip() -> None:
         "/api/keys/9/pins",
         "/api/workers",
         "/api/worker-link",
-        "/api/cache/status",
         "/api/fallbacks",
         "/api/pulls",
         "/api/pulls/abc",
@@ -238,7 +237,6 @@ async def test_admin_api_status_includes_sensitive_sections(dash_client) -> None
     assert r.status_code == 200
     body = r.json()
     assert "workers" in body
-    assert "cache" in body
     assert "active_pulls" in body
     assert "active_benchmarks" in body
 
@@ -271,7 +269,6 @@ async def test_viewer_api_status_hides_sensitive_sections(dash_client) -> None:
         "/api/keys/1/pins",
         "/api/fallbacks",
         "/api/pulls",
-        "/api/cache/status",
         "/api/workers",
         "/api/worker-link",
         "/api/benchmarks/fill-missing/job-x",

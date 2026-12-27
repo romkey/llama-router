@@ -155,21 +155,10 @@ class Settings(BaseSettings):
     # needs a dashboard sign-in like the rest of the dashboard.
     metrics_enabled: bool = True
     metrics_token: str = ""
-    cache_enabled: bool = True
-    cache_dir: str = "./model_cache"
-    cache_host: str = "127.0.0.1"
-    """Cache bind address. Loopback by default: the cache is unauthenticated
-    unless ``cache_token`` is set, so exposing it to the LAN is opt-in."""
+    # The Ollama registry cache is gone, but Ollama keeps models pulled through
+    # it as ``host:port/library/name``. These still say which prefix to hide.
     cache_port: int = 9200
     cache_external_host: str = ""
-    cache_token: str = ""
-    """When set, every cache request must send ``Authorization: Bearer <token>``.
-    Stock Ollama cannot send one; use it with a reverse proxy that adds it."""
-    cache_max_bytes: int = 0
-    """Upper bound on cached blob bytes; least recently used blobs are evicted
-    after each download to stay under it. 0 means unlimited."""
-    cache_manifest_ttl_hours: int = 240
-    cache_max_concurrent_blobs: int = 4
     sentry_dsn: str = ""
     sentry_environment: str = "production"
     sentry_traces_sample_rate: float = 0.0

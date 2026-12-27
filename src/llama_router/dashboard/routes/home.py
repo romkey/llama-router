@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
@@ -40,7 +39,7 @@ from ..pages import (
 )
 from .benchmarks import _active_benchmarks, _active_fill_benchmarks
 from .providers import _ADD_FORM_COOKIE, _add_provider_prefill, _clear_add_form
-from .pulls import _active_fill_pulls, _active_pulls
+from .pulls import _active_pulls
 from .routing import _DEFAULT_EXPLAIN_ENDPOINT
 from .workers import worker_rows
 
@@ -81,13 +80,6 @@ async def dashboard(request: Request):
     for b in all_benchmarks:
         benchmarks_by_model.setdefault(b["model_name"], []).append(b)
 
-    ollama_providers = [i for i in infos if i.provider.is_ollama]
-    ollama_count = len(ollama_providers)
-    model_provider_counts: dict[str, int] = {}
-    for info in ollama_providers:
-        for m in info.models:
-            model_provider_counts[m.name] = model_provider_counts.get(m.name, 0) + 1
-
     all_provider_counts: dict[str, int] = {}
     for info in infos:
         for m in info.models:
@@ -118,8 +110,6 @@ async def dashboard(request: Request):
             "chaos": [],
         }
         routing_summary = None
-        cache_stats = None
-        cached_models: set[str] = set()
         workers: list[dict[str, Any]] = []
         worker_link_status: dict[str, Any] | None = None
     else:
@@ -203,13 +193,6 @@ async def dashboard(request: Request):
         }
         routing_summary = _routing_summary(pm)
 
-        cache = deps.get_cache()
-        # Each walks the cache directory: keep that off the event loop.
-        cache_stats = await asyncio.to_thread(cache.stats) if cache else None
-        if cache_stats is not None:
-            cache_stats["enabled"] = settings.cache_enabled
-        cached_models = await asyncio.to_thread(cache.cached_models) if cache else set()
-
         workers = await worker_rows(db, pm)
         worker_link_status = await deps.get_worker_link().status()
 
@@ -233,24 +216,6 @@ async def dashboard(request: Request):
             owner_user_id=owner_user_id,
         )
 
-    provider_model_names = {m["name"] for m in all_models}
-    if not read_only:
-        cache = deps.get_cache()
-        if cache:
-            for detail in await asyncio.to_thread(cache.cached_model_details):
-                if detail["name"] not in provider_model_names:
-                    total_size = sum(b["size"] for b in detail["blobs"])
-                    all_models.append(
-                        {
-                            "name": detail["name"],
-                            "size": total_size,
-                            "digest": None,
-                            "modified_at": None,
-                            "details": {},
-                        }
-                    )
-            all_models.sort(key=lambda m: m["name"])
-
     resp = templates.TemplateResponse(
         request,
         "dashboard.html",
@@ -266,8 +231,6 @@ async def dashboard(request: Request):
                 "hf_models_dir": settings.hf_models_dir,
                 "models": all_models,
                 "benchmarks_by_model": benchmarks_by_model,
-                "ollama_count": ollama_count,
-                "model_provider_counts": model_provider_counts,
                 "all_provider_counts": all_provider_counts,
                 "model_request_counts": model_request_counts,
                 "model_fallbacks": model_fallbacks,
@@ -302,11 +265,6 @@ async def dashboard(request: Request):
                 "log_page": log_page,
                 "log_pages": log_pages,
                 "log_total": log_total,
-                "cache_stats": cache_stats,
-                "cached_models": cached_models,
-                "cache_external_host_set": bool(
-                    (settings.cache_external_host or "").strip()
-                ),
                 "workers": workers,
                 "worker_link": worker_link_status,
                 "worker_hub_enabled": settings.worker_hub_enabled,
@@ -374,7 +332,6 @@ def _provider_status_payload(info: Any, *, admin: bool = True) -> dict[str, Any]
 async def api_status(request: Request):
     _prune_completed(_active_pulls)
     _prune_completed(_active_benchmarks)
-    _prune_completed(_active_fill_pulls)
     _prune_completed(_active_fill_benchmarks)
 
     pm = deps.get_pm()
@@ -422,13 +379,6 @@ async def api_status(request: Request):
         active_pulls = {}
         active_benchmarks = {}
 
-    cache = deps.get_cache()
-    cache_stats = None
-    if admin_payload and cache:
-        cache_stats = await asyncio.to_thread(cache.stats)
-        if cache_stats is not None:
-            cache_stats["enabled"] = settings.cache_enabled
-
     payload: dict[str, Any] = {
         "provider_count": len(infos),
         "online_count": sum(1 for i in infos if i.provider.status.value != "offline"),
@@ -440,7 +390,6 @@ async def api_status(request: Request):
         "active_benchmarks": active_benchmarks,
     }
     if admin_payload:
-        payload["cache"] = cache_stats
         payload["workers"] = await worker_rows(db, pm)
         payload["worker_link"] = await deps.get_worker_link().status()
     return JSONResponse(payload)

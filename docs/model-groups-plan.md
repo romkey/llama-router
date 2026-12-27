@@ -275,6 +275,3 @@ there, but new tests for this feature go in new, strict files.
 - Should a group be visible to a hub when only some members are shared?
   This plan says yes (the hub routes only to the shared ones). The
   alternative is to hide groups from hubs entirely.
-- `ollama pull vision` through the registry cache makes no sense; the
-  cache should 404 for a group name rather than try upstream. Confirm
-  when implementing phase 4.

@@ -2,8 +2,8 @@
 
 **What:** an LLM router that puts many Ollama and OpenAI-compatible backends
 (and cloud APIs) behind one Ollama API, one OpenAI API and a web dashboard.
-**Runs as:** one process with four HTTP servers: dashboard :80, Ollama API
-:11434, OpenAI API :8080, Ollama registry cache :9200.
+**Runs as:** one process with three HTTP servers: dashboard :80, Ollama API
+:11434, OpenAI API :8080.
 **Talks to:** LLM backends over HTTP; SQLite by default (PostgreSQL or MySQL
 optional); other llama-routers over WebSocket worker links; Hugging Face;
 optionally Sentry, an OpenID Connect provider and an SMTP server.
@@ -21,7 +21,6 @@ optionally Sentry, an OpenID Connect provider and an SMTP server.
 - `src/llama_router/metrics.py`: Prometheus text format for `GET /metrics`.
 - `src/llama_router/catalog_changes.py`, `catalog_digest.py`, `mailer.py`: finds and sums up provider and model
   changes; the background task that records and emails them; SMTP. `dashboard/routes/changes.py` is the Changes page.
-- `src/llama_router/registry_cache/`: pull-through cache for Ollama pulls.
 - `src/llama_router/worker_link/`: hub and worker links.
 - `src/llama_router/router_identity.py`: router ID, loop guard (`X-Llama-Router-Path`).
 - `src/llama_router/provider_manager.py`, `probe.py`: discovery, probing, health.

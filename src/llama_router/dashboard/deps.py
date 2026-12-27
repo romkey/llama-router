@@ -11,7 +11,6 @@ from ..config import settings
 from ..database import Database
 from ..provider_manager import ProviderManager
 from ..provider_secrets import session_signing_key
-from ..registry_cache.cache import BlobCache
 from ..worker_link.worker import WorkerLinkManager
 
 if TYPE_CHECKING:
@@ -19,7 +18,6 @@ if TYPE_CHECKING:
 
 _db: Database | None = None
 _pm: ProviderManager | None = None
-_blob_cache: BlobCache | None = None
 _worker_link: WorkerLinkManager | None = None
 _auto_benchmark: AutoBenchmarker | None = None
 _dashboard_session_secret_cache: str | None = None
@@ -29,11 +27,6 @@ def init(db: Database, pm: ProviderManager) -> None:
     global _db, _pm
     _db = db
     _pm = pm
-
-
-def init_cache(cache: BlobCache) -> None:
-    global _blob_cache
-    _blob_cache = cache
 
 
 def init_worker_link(manager: WorkerLinkManager) -> None:
@@ -81,10 +74,6 @@ def get_pm() -> ProviderManager:
     if _pm is None:
         raise RuntimeError("pm is not initialised; call init() first")
     return _pm
-
-
-def get_cache() -> BlobCache | None:
-    return _blob_cache
 
 
 def invalidate_dashboard_session_secret_cache() -> None:
