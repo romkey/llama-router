@@ -44,6 +44,7 @@ from ..form_values import _positive_int, _usd, _utc_day_start
 from ..middleware import invalidate_dashboard_user_count_cache
 from ..pages import _require_admin, dash_page_ctx, templates
 from .login import _clear_cookie
+from .workers import delete_worker, disable_worker
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -145,6 +146,10 @@ async def users_delete(request: Request, user_id: int):
     usable_admin = target["is_admin"] and target.get("approved", True)
     if usable_admin and await db.count_dashboard_admins() <= 1:
         return RedirectResponse(url="/users?error=last-admin", status_code=303)
+    # Their workers go first: providers private to a user no longer there would
+    # belong to whoever is given the same id later.
+    for worker in await db.list_workers(user_id):
+        await delete_worker(worker)
     await db.delete_dashboard_user(user_id)
     invalidate_dashboard_user_count_cache()
     return RedirectResponse(url="/users", status_code=303)
@@ -346,7 +351,8 @@ async def users_usage(request: Request) -> JSONResponse:
 async def users_unapprove(request: Request, user_id: int):
     """Send an account back to waiting for approval: its sessions end and
     its API keys are held ("owner not approved") until an admin lifts the
-    hold; approving again does not lift it."""
+    hold, and their workers are disabled until an admin enables them;
+    approving again does neither."""
     _require_admin(request)
     db = deps.get_db()
     user = getattr(request.state, "dashboard_user", None)
@@ -355,6 +361,8 @@ async def users_unapprove(request: Request, user_id: int):
     if not await db.unapprove_dashboard_user(user_id):
         raise HTTPException(status_code=404, detail="User not found")
     await hold_user_keys(db, user_id, REASON_UNAPPROVED, by_user_id=_actor(request))
+    for worker in await db.list_workers(user_id):
+        await disable_worker(worker)
     logger.info("Dashboard user %d un-approved", user_id)
     return RedirectResponse(url="/users?updated=1", status_code=303)
 

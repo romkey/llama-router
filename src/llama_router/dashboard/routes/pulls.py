@@ -21,7 +21,7 @@ from ...background import spawn
 from ...client_address import client_ip
 from ...config import settings
 from ...httpx_errors import describe_httpx_error
-from ...models import RequestLog
+from ...models import ProviderInfo, RequestLog
 from .. import deps
 from ..pages import _is_admin, _provider_url
 
@@ -182,6 +182,16 @@ def _cache_registry_url() -> str | None:
     return f"http://{host}:{settings.cache_port}"
 
 
+async def _shared_infos() -> list[ProviderInfo]:
+    """Every provider but users' private workers: pulling a model "everywhere"
+    must not fill someone's own disk."""
+    return [
+        i
+        for i in await deps.get_pm().list_provider_infos()
+        if i.provider.private_to_user_id is None
+    ]
+
+
 @router.post("/api/pull")
 async def api_pull_model(request: Request):
     """Start a pull as a background task and return immediately."""
@@ -208,7 +218,7 @@ async def api_pull_model(request: Request):
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail="Invalid provider_id") from exc
     else:
-        infos = await pm.list_provider_infos()
+        infos = await _shared_infos()
         provider_ids = [
             i.provider.id
             for i in infos
@@ -552,7 +562,7 @@ async def api_fill_missing_pulls():
     pm = deps.get_pm()
     cache_url = _cache_registry_url()
 
-    infos = await pm.list_provider_infos()
+    infos = await _shared_infos()
     all_model_names = sorted({m.name for info in infos for m in info.models})
 
     provider_missing: dict[int, list[str]] = {}
@@ -694,7 +704,7 @@ async def pull_model_all_legacy(model: str = Form(...)):
     """Legacy form-based pull-all — redirects immediately, pull runs in background."""
     pm = deps.get_pm()
     db = deps.get_db()
-    infos = await pm.list_provider_infos()
+    infos = await _shared_infos()
     provider_ids = [
         i.provider.id
         for i in infos

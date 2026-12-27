@@ -22,6 +22,7 @@ async def listed_models(
 ) -> list[dict[str, Any]]:
     """Rows for ``/api/tags`` and ``/v1/models``, sorted by name.
 
+    Providers private to *owner_user_id* count; other users' are left out.
     With *access* (an API key limited to some models and groups) only what
     the key may use is listed. With *owner_user_id* (the key's owner) their
     private groups are listed too, hiding anything of the same name.
@@ -34,15 +35,24 @@ async def listed_models(
     provider) only that provider's models are listed, and no groups.
     """
     exclude = router.hub_loopback_ids() if hub_only and router else None
-    table = await router.current_table() if router is not None else None
+    # A hub gets nobody's private providers.
+    viewer = None if hub_only else owner_user_id
+    table = (await router.current_table()).view(viewer) if router is not None else None
     inputs = router.inputs if router is not None else None
     if inputs is None:
         models = await db.list_all_models(
-            hub_only=hub_only, exclude_ids=exclude, only_id=provider_id
+            hub_only=hub_only,
+            exclude_ids=exclude,
+            only_id=provider_id,
+            user_id=viewer,
         )
     else:
         models = served_models(
-            inputs, hub_only=hub_only, exclude_ids=exclude, only_id=provider_id
+            inputs,
+            hub_only=hub_only,
+            exclude_ids=exclude,
+            only_id=provider_id,
+            user_id=viewer,
         )
     if table is None or provider_id is not None:
         return _allowed(models, table, access)
@@ -100,9 +110,11 @@ def served_models(
     hub_only: bool = False,
     exclude_ids: Iterable[int] | None = None,
     only_id: int | None = None,
+    user_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """What ``Database.list_all_models`` returns, built from routing inputs:
-    models of online providers, one row per name (the lowest model ID wins).
+    models of online providers, one row per name (the lowest model ID wins),
+    without the providers private to anyone but *user_id*.
     """
     skip = set(exclude_ids or ())
     best: dict[str, Any] = {}
@@ -110,6 +122,8 @@ def served_models(
         if p.id is None or p.status == ProviderStatus.OFFLINE:
             continue
         if (hub_only and not p.hub_shared) or p.id in skip:
+            continue
+        if not p.visible_to(user_id):
             continue
         if only_id is not None and p.id != only_id:
             continue

@@ -71,6 +71,7 @@ _TABLES: list[tuple[str, list[str]]] = [
             "worker_parent_id",
             "worker_remote_id",
             "max_concurrent",
+            "private_to_user_id",
         ],
     ),
     (
@@ -86,6 +87,9 @@ _TABLES: list[tuple[str, list[str]]] = [
             "created_at",
             "last_connected_at",
             "last_remote_addr",
+            "owner_user_id",
+            "sharing",
+            "notice_pending",
         ],
     ),
     (

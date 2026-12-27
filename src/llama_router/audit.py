@@ -163,6 +163,11 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     # Workers and their tokens
     "workers.api_create_worker": ("worker.create", "worker"),
     "workers.api_rotate_worker_token": ("worker.token_rotate", "worker"),
+    "workers.api_set_worker_sharing": ("worker.sharing", "worker"),
+    "my_workers.create_my_worker": ("my_worker.create", "worker"),
+    "my_workers.rotate_my_worker": ("my_worker.token_rotate", "worker"),
+    "my_workers.share_my_worker": ("my_worker.sharing", "worker"),
+    "my_workers.delete_my_worker": ("my_worker.delete", "worker"),
     "workers.api_set_worker_enabled": ("worker.enabled", "worker"),
     "workers.api_delete_worker": ("worker.delete", "worker"),
     "workers.api_set_hub_providers": ("worker_link.shared_providers", "system"),

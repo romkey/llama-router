@@ -18,7 +18,8 @@ from markupsafe import Markup
 
 from .. import __version__
 from ..database import Database
-from . import deps
+from ..models import Provider
+from . import deps, management_keys
 
 # Counting the whole request log is a full scan, and the dashboard asks on
 # every refresh; a page count up to this stale is fine.
@@ -252,6 +253,27 @@ def _require_admin(request: Request) -> None:
     user = getattr(request.state, "dashboard_user", None)
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Forbidden")
+
+
+def _person_id(request: Request) -> int | None:
+    """The signed-in person, whose private groups and providers they may use;
+    None for a management key, whose id is not a user's."""
+    user = getattr(request.state, "dashboard_user", None)
+    if user is None or user.auth_source == management_keys.AUTH_SOURCE:
+        return None
+    return int(user.id)
+
+
+def _may_see(request: Request, provider: Provider) -> bool:
+    """Admins see every provider (they manage them); anyone else those
+    everyone may use and their own."""
+    return _is_admin(request) or provider.visible_to(_person_id(request))
+
+
+async def _hidden_provider_ids(request: Request) -> set[int | None]:
+    """The providers private to someone else, for a user who is no admin."""
+    providers = await deps.get_db().list_providers()
+    return {p.id for p in providers if not _may_see(request, p)}
 
 
 def _is_admin(request: Request) -> bool:

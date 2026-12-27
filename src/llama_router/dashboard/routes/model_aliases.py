@@ -12,6 +12,7 @@ from fastapi.responses import (
 )
 
 from .. import deps
+from ..pages import _person_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -73,13 +74,16 @@ def suggest_aliases(
 
 
 @router.get("/api/model-aliases")
-async def list_model_aliases():
+async def list_model_aliases(request: Request):
     """All aliases (alias -> canonical) and suggested new ones."""
     db = deps.get_db()
     aliases = await db.get_model_aliases()
     names: dict[int, set[str]] = {}
+    person = _person_id(request)
+    visible = {p.id for p in await db.list_providers() if p.visible_to(person)}
     for m in await db.get_all_provider_models():
-        names.setdefault(m.provider_id, set()).add(m.name)
+        if m.provider_id in visible:
+            names.setdefault(m.provider_id, set()).add(m.name)
     return JSONResponse(
         {"aliases": aliases, "suggestions": suggest_aliases(names, aliases)}
     )
@@ -135,7 +139,10 @@ async def delete_model_all_providers(model: str = Form(...)):
     targets = [
         i
         for i in infos
-        if i.provider.is_ollama and any(m.name == model for m in i.models)
+        if i.provider.is_ollama
+        # A user's own machine is theirs to clean up.
+        and i.provider.private_to_user_id is None
+        and any(m.name == model for m in i.models)
     ]
 
     async def _delete_one(info):

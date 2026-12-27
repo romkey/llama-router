@@ -16,6 +16,13 @@ class HotModel(TypedDict, total=False):
 
 WORKER_URL_SCHEME = "worker://"
 
+# Whether a worker a user registered is offered to everyone: only its owner
+# uses it, the owner asked to share it, an admin approved that, or refused.
+SHARING_PRIVATE = "private"
+SHARING_REQUESTED = "requested"
+SHARING_APPROVED = "approved"
+SHARING_DECLINED = "declined"
+
 
 class ProviderStatus(StrEnum):
     IDLE = "idle"
@@ -108,6 +115,13 @@ class Provider(BaseModel):
     hub_shared: bool = True
     # Requests sent to the provider at once; more wait in line. None: no limit.
     max_concurrent: int | None = None
+    # The only dashboard user who may see and use the provider: the owner of
+    # a worker that is not shared (see dashboard/my_workers.py). None: anyone.
+    private_to_user_id: int | None = None
+
+    def visible_to(self, user_id: int | None) -> bool:
+        """Whether *user_id* (None: nobody in particular) may use it."""
+        return self.private_to_user_id is None or self.private_to_user_id == user_id
 
     @property
     def is_cloud(self) -> bool:
