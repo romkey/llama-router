@@ -27,6 +27,7 @@ from llama_router.models import (
     ProviderModel,
     ProviderStatus,
 )
+from llama_router.outages import Failure
 from llama_router.provider_manager import ProviderManager
 from llama_router.router import Router
 from llama_router.worker_notices import WorkerNotices
@@ -395,8 +396,10 @@ async def test_other_users_see_nothing_of_a_private_worker(hub: Any) -> None:
     root = await _admin(db)
     _, pid = await _worker(db, pm, ann)
     await pm.router.rebuild()
-    for _ in range(5):
-        pm.stats.outages.failed(pid, PRIVATE_MODEL, "chat", "timeout")
+    pm.stats.outages.failed(
+        pid, PRIVATE_MODEL, "chat", Failure("model", "timeout"), local=True
+    )
+    assert PRIVATE_MODEL in str(pm.stats.outages.active())
     # Every page and API of the dashboard, so a new one is covered too.
     paths = {
         r.path
