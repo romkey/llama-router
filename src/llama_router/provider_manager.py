@@ -907,9 +907,9 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
 
     @staticmethod
     def _strip_cache_prefix(name: str) -> str:
-        """Remove the cache registry prefix that Ollama adds to model names.
+        """Remove the prefix of the former Ollama registry cache from a name.
 
-        Models pulled through the cache get stored as e.g.
+        Models pulled through that cache are still stored as e.g.
         ``host:9200/library/llama3.2:latest``.  Strip the ``host:port/library/``
         (or ``host:port/``) prefix so we display just ``llama3.2:latest``.
         """

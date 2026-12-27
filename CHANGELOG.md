@@ -7,6 +7,26 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+### Removed
+
+- **The Ollama registry cache** (port 9200), its Cache tab, its
+  `/api/cache/*` routes and most `LLAMA_ROUTER_CACHE_*` variables. Ollama now
+  pulls straight from its registry. Cached files are left in `model_cache` on
+  the data volume; delete the directory when you no longer want them. Keep
+  `LLAMA_ROUTER_CACHE_EXTERNAL_HOST` and `LLAMA_ROUTER_CACHE_PORT` if you set
+  them: they let the router recognise models pulled through the cache.
+- **Pull Missing Models Everywhere** and **Pull all**, with
+  `/api/pulls/fill-missing` and `/models/pull-all`. The first asked every
+  Ollama server for every model, including cloud and llama.cpp ones it could
+  not pull. Pull from an Ollama provider's page instead.
+
+### Changed
+
+- `POST /api/pull` on the dashboard port needs a `provider_id`; without one it
+  used to pull to every Ollama provider.
+- An Ollama provider's page suggests only models that other Ollama providers
+  have.
+
 ## [0.35.1] - 2026-12-20
 
 ### Fixed

@@ -34,7 +34,6 @@
 {{ pane('models', 'Models', 'cpu') }}
 {% if show_workers %}{{ pane('workers', 'Workers', 'diagram-3') }}{% endif %}
 {% if show_log %}{{ pane('log', 'Log', 'journal-text', badge=true) }}{% endif %}
-{% if show_cache %}{{ pane('cache', 'Cache', 'archive') }}{% endif %}
 {# Access #}
 {% if show_api_keys or show_users_tab %}
 {% call menu('Access', 'shield-lock', request.url.path in ('/users', '/audit')) %}

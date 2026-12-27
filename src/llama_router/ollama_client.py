@@ -9,7 +9,6 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
 import httpx
 
@@ -205,7 +204,6 @@ class OllamaClient:
     async def pull_model(
         self,
         model: str,
-        cache_registry_url: str | None = None,
         progress_callback: Any | None = None,
     ) -> dict:
         """Pull a model, streaming NDJSON progress. Returns the final status.
@@ -216,31 +214,7 @@ class OllamaClient:
 
         Raises ``RuntimeError`` if Ollama reports an error in the stream.
         """
-        pull_model = model
-        insecure = False
-        if cache_registry_url:
-            parsed = urlparse(cache_registry_url)
-            host_port = parsed.netloc or parsed.path.rstrip("/")
-            base_name = model.split("@", 1)[0] if "@" in model else model
-            if "/" not in base_name:
-                pull_model = f"{host_port}/library/{base_name}"
-            else:
-                pull_model = f"{host_port}/{base_name}"
-            insecure = True
-
-        logger.debug(
-            "Pull rewrite: original=%r pull_model=%r insecure=%s",
-            model,
-            pull_model,
-            insecure,
-        )
-        logger.info(
-            "Starting pull: model=%s pull_model=%s insecure=%s base_url=%s",
-            model,
-            pull_model,
-            insecure,
-            self._base_url,
-        )
+        logger.info("Starting pull: model=%s base_url=%s", model, self._base_url)
 
         last_status: dict = {}
         last_logged_pct: int = -1
@@ -250,7 +224,7 @@ class OllamaClient:
             async with self._http.stream(
                 "POST",
                 "/api/pull",
-                json={"model": pull_model, "stream": True, "insecure": insecure},
+                json={"model": model, "stream": True},
                 timeout=httpx.Timeout(30.0, read=1800.0),
             ) as resp:
                 await raise_for_stream_status(resp)

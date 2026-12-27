@@ -484,35 +484,7 @@
             </div>
         </div>
         {% endif %}
-        {% if cache_stats and not read_only %}
-        {% if cache_stats.get("enabled", true) and not cache_external_host_set %}
-        <div class="alert alert-warning py-2 mb-2 small">
-            <i class="bi bi-exclamation-triangle-fill me-1"></i>
-            <strong>Cache not reachable by remote providers.</strong> Set <code>LLAMA_ROUTER_CACHE_EXTERNAL_HOST</code> so pulls use the cache.
-        </div>
-        {% endif %}
-        <div class="mb-3">
-            <div class="input-group input-group-sm d-inline-flex" style="max-width: 400px;">
-                <input type="text" class="form-control" id="models-cache-input" placeholder="Cache model by name (e.g. llama3.2:latest) — no pull to provider" onkeydown="if(event.key==='Enter')cacheModelByName()">
-                <button class="btn btn-outline-success" id="btn-models-cache" onclick="cacheModelByName()" title="Download to registry cache only, no pull to any provider">
-                    <i class="bi bi-archive me-1"></i>Cache
-                </button>
-            </div>
-        </div>
-        {% endif %}
         {% if models %}
-        {% if not read_only %}
-        <div class="mb-3 d-flex justify-content-between align-items-center">
-            <button class="btn btn-sm btn-outline-primary" id="btn-fill-pulls" onclick="fillMissingPulls()">
-                <i class="bi bi-diagram-3 me-1"></i>Pull Missing Models Everywhere
-            </button>
-            {% if cache_stats %}
-            <button class="btn btn-sm btn-outline-success" id="btn-cache-all" onclick="cacheAllModels()">
-                <i class="bi bi-archive me-1"></i>Cache all models
-            </button>
-            {% endif %}
-        </div>
-        {% endif %}
         <div class="table-responsive">
             <table class="table table-hover" id="models-table">
                 <thead>
@@ -521,7 +493,6 @@
                         <th>Size</th>
                         <th>Providers</th>
                         <th>Requests</th>
-                        <th>Cached</th>
                         <th>Fallback</th>
                         <th>Modified</th>
                         {% if not read_only %}<th></th>{% endif %}
@@ -529,7 +500,6 @@
                 </thead>
                 <tbody>
                     {% for m in models %}
-                    {% set on_all = model_provider_counts.get(m.name, 0) >= ollama_count and ollama_count > 0 %}
                     <tr data-model="{{ m.name }}">
                         <td>
                             <code>
@@ -541,13 +511,6 @@
                         <td>{{ "%.1f GB" | format(m.size / 1073741824) if m.size else "—" }}</td>
                         <td>{{ all_provider_counts.get(m.name, 0) }}</td>
                         <td>{{ model_request_counts.get(m.name, 0) }}</td>
-                        <td>
-                            {% if m.name in cached_models %}
-                            <i class="bi bi-archive-fill text-success" title="Cached in registry"></i>
-                            {% else %}
-                            <span class="text-muted">—</span>
-                            {% endif %}
-                        </td>
                         <td class="small" data-fallback-cell="{{ m.name }}">
                             {% if model_fallbacks.get(m.name) %}
                             <code>{{ model_fallbacks[m.name] }}</code>
@@ -565,14 +528,6 @@
                         <td class="text-end text-nowrap">
                             <button class="btn btn-sm btn-outline-secondary btn-set-fallback" data-model="{{ m.name }}" title="Set fallback model" aria-label="Set fallback model">
                                 <i class="bi bi-arrow-return-right"></i>
-                            </button>
-                            {% if cache_stats %}
-                            <button class="btn btn-sm btn-outline-success btn-cache-model" data-model="{{ m.name }}" title="Cache model locally" {% if m.name in cached_models %}disabled{% endif %}>
-                                <i class="bi bi-archive me-1"></i>Cache
-                            </button>
-                            {% endif %}
-                            <button class="btn btn-sm btn-outline-primary btn-pull-all" data-model="{{ m.name }}" title="Pull to all Ollama providers" {% if on_all %}disabled{% endif %}>
-                                <i class="bi bi-download me-1"></i>Pull all
                             </button>
                             <form method="post" action="/models/delete-all" class="d-inline">
                                 <input type="hidden" name="model" value="{{ m.name }}">
@@ -1651,173 +1606,6 @@
             <i class="bi bi-info-circle me-2"></i>{% if read_only %}No requests logged for your current API keys yet.{% else %}No requests logged yet. Requests through the Ollama or OpenAI APIs and provider events such as refreshes appear here.{% endif %}
         </div>
         {% endif %}
-    </div>
-    {% endif %}
-
-    {% if cache_stats and show_cache %}
-    <!-- ==================== CACHE TAB ==================== -->
-    <div class="tab-pane fade" id="cache-pane" role="tabpanel" aria-labelledby="cache-tab" tabindex="0">
-        {% if cache_stats.get("enabled", true) and not cache_external_host_set %}
-        <div class="alert alert-warning mb-3">
-            <i class="bi bi-exclamation-triangle-fill me-2"></i>
-            <strong>LLAMA_ROUTER_CACHE_EXTERNAL_HOST is not set.</strong>
-            Remote Ollama providers (e.g. on other machines) will not use this cache — they will download from the internet.
-            Set it to the IP or hostname that your providers can reach (e.g. this machine's LAN IP).
-        </div>
-        {% endif %}
-        <div class="row g-4">
-            <div class="col-md-6">
-                <div class="card">
-                    <div class="card-header d-flex justify-content-between align-items-center">
-                        <h2 class="h5 mb-0"><i class="bi bi-archive me-2"></i>Registry Cache</h2>
-                        <button class="btn btn-sm btn-outline-danger" id="btn-clear-cache" onclick="clearCache()">
-                            <i class="bi bi-trash me-1"></i>Clear Cache
-                        </button>
-                    </div>
-                    <ul class="list-group list-group-flush">
-                        <li class="list-group-item d-flex justify-content-between align-items-center">
-                            <span class="text-muted">Status</span>
-                            <div class="form-check form-switch mb-0">
-                                <input class="form-check-input" type="checkbox" role="switch" id="cache-toggle" {{ "checked" if cache_stats and cache_stats.get("enabled", true) else "" }} onchange="toggleCache()">
-                                <label class="form-check-label" for="cache-toggle" id="cache-toggle-label">
-                                    <span class="badge {{ 'bg-success' if cache_stats and cache_stats.get('enabled', true) else 'bg-secondary' }}" id="cache-status-badge">
-                                        {{ "Enabled" if cache_stats and cache_stats.get("enabled", true) else "Disabled" }}
-                                    </span>
-                                </label>
-                            </div>
-                        </li>
-                        <li class="list-group-item d-flex justify-content-between">
-                            <span class="text-muted">Cached Blobs</span>
-                            <span id="cache-blob-count">{{ cache_stats.blob_count }}</span>
-                        </li>
-                        <li class="list-group-item d-flex justify-content-between">
-                            <span class="text-muted">Cache Size</span>
-                            <span id="cache-size">
-                                {% if cache_stats.blob_bytes >= 1073741824 %}
-                                {{ "%.1f GB" | format(cache_stats.blob_bytes / 1073741824) }}
-                                {% elif cache_stats.blob_bytes >= 1048576 %}
-                                {{ "%.1f MB" | format(cache_stats.blob_bytes / 1048576) }}
-                                {% else %}
-                                {{ "%.0f KB" | format(cache_stats.blob_bytes / 1024) }}
-                                {% endif %}
-                            </span>
-                        </li>
-                        <li class="list-group-item d-flex justify-content-between">
-                            <span class="text-muted">Cached Manifests</span>
-                            <span id="cache-manifest-count">{{ cache_stats.manifest_count }}</span>
-                        </li>
-                        <li class="list-group-item d-flex justify-content-between">
-                            <span class="text-muted">Blob Hits / Misses</span>
-                            <span id="cache-blob-hits-misses">
-                                <span class="text-success">{{ cache_stats.blob_hits }}</span> / <span class="text-danger">{{ cache_stats.blob_misses }}</span>
-                            </span>
-                        </li>
-                        <li class="list-group-item d-flex justify-content-between">
-                            <span class="text-muted">Manifest Hits / Misses</span>
-                            <span id="cache-manifest-hits-misses">
-                                <span class="text-success">{{ cache_stats.manifest_hits }}</span> / <span class="text-danger">{{ cache_stats.manifest_misses }}</span>
-                            </span>
-                        </li>
-                        <li class="list-group-item d-flex justify-content-between">
-                            <span class="text-muted">Cache Directory</span>
-                            <code class="small">{{ cache_stats.cache_dir }}</code>
-                        </li>
-                    </ul>
-                </div>
-            </div>
-            <div class="col-md-6">
-                <div class="card mb-3">
-                    <div class="card-header">
-                        <h2 class="h5 mb-0"><i class="bi bi-download me-2"></i>Cache a Model</h2>
-                    </div>
-                    <div class="card-body">
-                        <p class="text-muted small mb-2">Download a model from the Ollama registry into the local cache without pulling it to any provider.</p>
-                        <div class="input-group">
-                            <input type="text" class="form-control" id="cache-model-input" placeholder="e.g. llama3.2:latest" onkeydown="if(event.key==='Enter')cacheModelManual()">
-                            <button class="btn btn-success" id="btn-cache-model-manual" onclick="cacheModelManual()">
-                                <i class="bi bi-archive me-1"></i>Cache
-                            </button>
-                        </div>
-                        <div id="cache-model-status-area" class="mt-2"></div>
-                    </div>
-                </div>
-                <div class="card">
-                    <div class="card-header">
-                        <h2 class="h5 mb-0"><i class="bi bi-cpu me-2"></i>Cached Models</h2>
-                    </div>
-                    <div class="card-body p-0" id="cache-models-list">
-                        {% if cache_stats.model_details %}
-                        <div class="accordion accordion-flush" id="cache-model-accordion">
-                            {% for md in cache_stats.model_details %}
-                            {% set mid = "cm-" ~ loop.index %}
-                            {% set blob_cached = md.blobs | selectattr("cached") | list | length %}
-                            <div class="accordion-item">
-                                <h3 class="accordion-header">
-                                    <button class="accordion-button collapsed py-2 px-3" type="button" data-bs-toggle="collapse" data-bs-target="#{{ mid }}">
-                                        <span class="me-2">
-                                            {% if md.fully_cached %}
-                                            <i class="bi bi-check-circle-fill text-success"></i>
-                                            {% else %}
-                                            <i class="bi bi-exclamation-circle-fill text-warning"></i>
-                                            {% endif %}
-                                        </span>
-                                        <code>{{ md.name }}</code>
-                                        <span class="text-muted small ms-2">({{ blob_cached }}/{{ md.blobs | length }} blobs)</span>
-                                    </button>
-                                </h3>
-                                <div id="{{ mid }}" class="accordion-collapse collapse" data-bs-parent="#cache-model-accordion">
-                                    <div class="accordion-body p-0">
-                                        <table class="table table-sm mb-0 small">
-                                            <thead>
-                                                <tr>
-                                                    <th class="ps-3">Type</th>
-                                                    <th>Digest</th>
-                                                    <th>Size</th>
-                                                    <th class="text-center">Cached</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {% for b in md.blobs %}
-                                                <tr>
-                                                    <td class="ps-3 text-muted">{{ b.label }}</td>
-                                                    <td><code class="text-muted">{{ b.digest[:19] }}…</code></td>
-                                                    <td>{{ "%.1f GB" | format(b.size / 1073741824) if b.size >= 1073741824 else ("%.1f MB" | format(b.size / 1048576) if b.size >= 1048576 else ("%.0f KB" | format(b.size / 1024))) }}</td>
-                                                    <td class="text-center">
-                                                        {% if b.cached %}
-                                                        <i class="bi bi-check-circle-fill text-success"></i>
-                                                        {% else %}
-                                                        <i class="bi bi-x-circle text-danger"></i>
-                                                        {% endif %}
-                                                    </td>
-                                                </tr>
-                                                {% endfor %}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
-                            </div>
-                            {% endfor %}
-                        </div>
-                        {% else %}
-                        <div class="text-muted p-3">No models cached yet.</div>
-                        {% endif %}
-                    </div>
-                </div>
-                <div class="card mt-3">
-                    <div class="card-header">
-                        <h2 class="h5 mb-0">How It Works</h2>
-                    </div>
-                    <div class="card-body">
-                        <p class="mb-2">The registry cache acts as a pull-through proxy for the Ollama model registry. When a model is pulled:</p>
-                        <ol class="mb-2 small">
-                            <li>The first pull downloads from <code>registry.ollama.ai</code> and caches the blobs locally</li>
-                            <li>Subsequent pulls on other providers are served from the local cache at LAN speed</li>
-                        </ol>
-                        <p class="text-muted small mb-0">Blobs are content-addressed (SHA256) and never expire. Manifests are cached for 10 days and re-fetched after that.</p>
-                    </div>
-                </div>
-            </div>
-        </div>
     </div>
     {% endif %}
 
@@ -3029,66 +2817,6 @@ function updateDashboard(data) {
         });
     }
 
-    if (data.cache) {
-        setText('cache-blob-count', data.cache.blob_count);
-        setText('cache-manifest-count', data.cache.manifest_count);
-        var badge = document.getElementById('cache-status-badge');
-        var toggle = document.getElementById('cache-toggle');
-        if (badge) {
-            badge.className = data.cache.enabled ? 'badge bg-success' : 'badge bg-secondary';
-            badge.textContent = data.cache.enabled ? 'Enabled' : 'Disabled';
-        }
-        if (toggle) toggle.checked = data.cache.enabled;
-        var sizeEl = document.getElementById('cache-size');
-        if (sizeEl) sizeEl.textContent = formatBytes(data.cache.blob_bytes);
-        var blobHM = document.getElementById('cache-blob-hits-misses');
-        if (blobHM) blobHM.innerHTML = '<span class="text-success">' + esc(data.cache.blob_hits) + '</span> / <span class="text-danger">' + esc(data.cache.blob_misses) + '</span>';
-        var maniHM = document.getElementById('cache-manifest-hits-misses');
-        if (maniHM) maniHM.innerHTML = '<span class="text-success">' + esc(data.cache.manifest_hits) + '</span> / <span class="text-danger">' + esc(data.cache.manifest_misses) + '</span>';
-        var cmList = document.getElementById('cache-models-list');
-        if (cmList && data.cache.model_details) {
-            if (data.cache.model_details.length > 0) {
-                var html = '<div class="accordion accordion-flush" id="cache-model-accordion">';
-                data.cache.model_details.forEach(function(md, idx) {
-                    var mid = 'cm-d-' + idx;
-                    var blobCached = md.blobs.filter(function(b) { return b.cached; }).length;
-                    var icon = md.fully_cached
-                        ? '<i class="bi bi-check-circle-fill text-success"></i>'
-                        : '<i class="bi bi-exclamation-circle-fill text-warning"></i>';
-                    html += '<div class="accordion-item">' +
-                        '<h3 class="accordion-header">' +
-                        '<button class="accordion-button collapsed py-2 px-3" type="button" data-bs-toggle="collapse" data-bs-target="#' + mid + '">' +
-                        '<span class="me-2">' + icon + '</span>' +
-                        '<code>' + esc(md.name) + '</code>' +
-                        '<span class="text-muted small ms-2">(' + esc(blobCached) + '/' + esc(md.blobs.length) + ' blobs)</span>' +
-                        '</button></h3>' +
-                        '<div id="' + mid + '" class="accordion-collapse collapse" data-bs-parent="#cache-model-accordion">' +
-                        '<div class="accordion-body p-0">' +
-                        '<table class="table table-sm mb-0 small"><thead><tr>' +
-                        '<th class="ps-3">Type</th><th>Digest</th><th>Size</th><th class="text-center">Cached</th>' +
-                        '</tr></thead><tbody>';
-                    md.blobs.forEach(function(b) {
-                        var sizeStr = b.size >= 1073741824 ? (b.size / 1073741824).toFixed(1) + ' GB'
-                            : b.size >= 1048576 ? (b.size / 1048576).toFixed(1) + ' MB'
-                            : Math.round(b.size / 1024) + ' KB';
-                        var cachedIcon = b.cached
-                            ? '<i class="bi bi-check-circle-fill text-success"></i>'
-                            : '<i class="bi bi-x-circle text-danger"></i>';
-                        html += '<tr><td class="ps-3 text-muted">' + esc(b.label) + '</td>' +
-                            '<td><code class="text-muted">' + esc(String(b.digest || '').substring(0, 19)) + '\u2026</code></td>' +
-                            '<td>' + esc(sizeStr) + '</td>' +
-                            '<td class="text-center">' + cachedIcon + '</td></tr>';
-                    });
-                    html += '</tbody></table></div></div></div>';
-                });
-                html += '</div>';
-                cmList.innerHTML = html;
-            } else {
-                cmList.innerHTML = '<div class="text-muted p-3">No models cached yet.</div>';
-            }
-        }
-    }
-
     if (data.workers || data.worker_link) renderWorkers(data.workers || [], data.worker_link);
 
     const byId = {};
@@ -3672,71 +3400,8 @@ function setAllowUnauthenticated(input) {
 }
 
 var _trackedPulls = {};
-var _bulkPullJobId = null;
 var _bulkBenchJobId = null;
 var _pinsKeyId = null;
-
-function fillMissingPulls() {
-    if (!dashRequireWrite()) return;
-    var btn = document.getElementById('btn-fill-pulls');
-    if (!btn) return;
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Starting…';
-    fetch('/api/pulls/fill-missing', {method: 'POST'})
-        .then(function(r) { return r.json(); })
-        .then(function(data) {
-            _bulkPullJobId = data.job_id;
-            pollFillMissingPulls(_bulkPullJobId);
-        })
-        .catch(function() {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-diagram-3 me-1"></i>Pull Missing Models Everywhere';
-        });
-}
-
-function pollFillMissingPulls(jobId) {
-    fetch('/api/pulls/fill-missing/' + jobId)
-        .then(function(r) { return r.json(); })
-        .then(function(data) {
-            showBulkPullStatus(data);
-            if (data.status === 'running') {
-                setTimeout(function() { pollFillMissingPulls(jobId); }, 2000);
-            } else {
-                var btn = document.getElementById('btn-fill-pulls');
-                if (btn) {
-                    btn.disabled = false;
-                    btn.innerHTML = '<i class="bi bi-diagram-3 me-1"></i>Pull Missing Models Everywhere';
-                }
-                refreshStatus();
-            }
-        })
-        .catch(function() { setTimeout(function() { pollFillMissingPulls(jobId); }, 3000); });
-}
-
-function showBulkPullStatus(data) {
-    var area = document.getElementById('pull-status-area');
-    if (!area) return;
-    var el = document.getElementById('bulk-pull-banner');
-    if (!el) {
-        el = document.createElement('div');
-        el.id = 'bulk-pull-banner';
-        el.className = 'alert alert-info d-flex align-items-center mb-2';
-        area.prepend(el);
-    }
-    if (data.status === 'running') {
-        el.className = 'alert alert-info d-flex align-items-center mb-2';
-        el.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>' +
-            '<span><strong>Pull missing models</strong> — ' + esc(data.progress || '') +
-            ' (' + esc(data.completed) + '/' + esc(data.total) + ' complete)</span>';
-    } else {
-        var ok = data.failed === 0;
-        el.className = 'alert ' + (ok ? 'alert-success' : 'alert-warning') + ' d-flex align-items-center mb-2';
-        el.innerHTML = '<i class="bi ' + (ok ? 'bi-check-circle-fill' : 'bi-exclamation-triangle-fill') + ' me-2"></i>' +
-            '<span><strong>Pull missing models</strong> done — ' + esc(data.completed) + '/' + esc(data.total) +
-            ' complete' + (data.failed > 0 ? ', ' + esc(data.failed) + ' failed' : '') + '</span>';
-        setTimeout(function() { el.remove(); }, 12000);
-    }
-}
 
 var _abTimer = null;
 function _abEsc(v) {
@@ -3872,31 +3537,6 @@ function showBulkBenchmarkStatus(data) {
     }
 }
 
-document.addEventListener('click', function(e) {
-    var btn = e.target.closest('.btn-pull-all');
-    if (!btn) return;
-    if (!dashRequireWrite()) return;
-    e.preventDefault();
-    var model = btn.dataset.model;
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Pulling\u2026';
-    fetch('/api/pull', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({model: model})
-    })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-        _trackedPulls[data.pull_id] = {model: model, btn: btn};
-        showPullBanner(data.pull_id, model, 'pulling', 0, 0, 0, '');
-        pollPull(data.pull_id);
-    })
-    .catch(function() {
-        btn.disabled = false;
-        btn.innerHTML = '<i class="bi bi-download me-1"></i>Pull all';
-    });
-});
-
 function showPullBanner(pullId, model, status, completed, total, failed, progress) {
     var area = document.getElementById('pull-status-area');
     if (!area) return;
@@ -3951,204 +3591,6 @@ function pollPull(pullId) {
         .catch(function() {
             setTimeout(function() { pollPull(pullId); }, 3000);
         });
-}
-
-function clearCache() {
-    if (!dashRequireWrite()) return;
-    if (!confirm('Clear the entire model cache? Cached blobs will need to be re-downloaded.')) return;
-    var btn = document.getElementById('btn-clear-cache');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Clearing\u2026';
-    fetch('/api/cache/clear', {method: 'POST'})
-        .then(function(r) { return r.json(); })
-        .then(function() {
-            btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Cleared';
-            setText('cache-blob-count', '0');
-            var sizeEl = document.getElementById('cache-size');
-            if (sizeEl) sizeEl.textContent = '0 KB';
-            setTimeout(function() {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="bi bi-trash me-1"></i>Clear Cache';
-            }, 3000);
-        })
-        .catch(function() {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-trash me-1"></i>Clear Cache';
-        });
-}
-
-function toggleCache() {
-    if (!dashRequireWrite()) return;
-    fetch('/api/cache/toggle', {method: 'POST'})
-        .then(function(r) { return r.json(); })
-        .then(function(data) {
-            var badge = document.getElementById('cache-status-badge');
-            var toggle = document.getElementById('cache-toggle');
-            if (data.enabled) {
-                badge.className = 'badge bg-success';
-                badge.textContent = 'Enabled';
-                if (toggle) toggle.checked = true;
-            } else {
-                badge.className = 'badge bg-secondary';
-                badge.textContent = 'Disabled';
-                if (toggle) toggle.checked = false;
-            }
-        });
-}
-
-document.addEventListener('click', function(e) {
-    var btn = e.target.closest('.btn-cache-model');
-    if (!btn) return;
-    if (!dashRequireWrite()) return;
-    e.preventDefault();
-    var model = btn.dataset.model;
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Caching\u2026';
-    fetch('/api/cache/model', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({model: model})
-    })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-        _trackedPulls[data.pull_id] = {model: model, btn: btn};
-        showPullBanner(data.pull_id, model, 'pulling', 0, 0, 0, 'caching\u2026');
-        pollPull(data.pull_id);
-    })
-    .catch(function() {
-        btn.disabled = false;
-        btn.innerHTML = '<i class="bi bi-archive me-1"></i>Cache';
-    });
-});
-
-function cacheModelByName() {
-    if (!dashRequireWrite()) return;
-    var input = document.getElementById('models-cache-input');
-    var btn = document.getElementById('btn-models-cache');
-    var model = input ? input.value.trim() : '';
-    if (!model) return;
-    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Caching\u2026'; }
-    fetch('/api/cache/model', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({model: model})
-    })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-        _trackedPulls[data.pull_id] = {model: model, btn: null};
-        showPullBanner(data.pull_id, model, 'pulling', 0, 0, 0, 'caching\u2026');
-        pollPull(data.pull_id);
-        if (input) input.value = '';
-        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="bi bi-archive me-1"></i>Cache'; }
-    })
-    .catch(function() {
-        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="bi bi-archive me-1"></i>Cache'; }
-    });
-}
-
-function cacheModelManual() {
-    if (!dashRequireWrite()) return;
-    var input = document.getElementById('cache-model-input');
-    var btn = document.getElementById('btn-cache-model-manual');
-    var model = input.value.trim();
-    if (!model) return;
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Caching\u2026';
-    fetch('/api/cache/model', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({model: model})
-    })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-        _trackedPulls[data.pull_id] = {model: model, btn: null};
-        var area = document.getElementById('cache-model-status-area');
-        if (area) {
-            var el = document.createElement('div');
-            el.id = 'cache-manual-banner-' + data.pull_id;
-            el.className = 'alert alert-info py-2 px-3 small d-flex align-items-center mb-1';
-            el.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Caching <strong class="ms-1">' + esc(model) + '</strong>';
-            area.prepend(el);
-        }
-        pollCacheManual(data.pull_id, model);
-        btn.disabled = false;
-        btn.innerHTML = '<i class="bi bi-archive me-1"></i>Cache';
-        input.value = '';
-    })
-    .catch(function() {
-        btn.disabled = false;
-        btn.innerHTML = '<i class="bi bi-archive me-1"></i>Cache';
-    });
-}
-
-function pollCacheManual(pullId, model) {
-    fetch('/api/pulls/' + pullId)
-        .then(function(r) { return r.json(); })
-        .then(function(data) {
-            var el = document.getElementById('cache-manual-banner-' + pullId);
-            if (!el) return;
-            if (data.status === 'pulling') {
-                el.className = 'alert alert-info py-2 px-3 small d-flex align-items-center mb-1';
-                var progress = data.progress || 'caching\u2026';
-                el.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span><span>Caching <strong>' + esc(model) + '</strong> &mdash; ' + esc(progress) + '</span>';
-                setTimeout(function() { pollCacheManual(pullId, model); }, 2000);
-            } else {
-                var ok = data.failed === 0;
-                el.className = 'alert ' + (ok ? 'alert-success' : 'alert-warning') + ' py-2 px-3 small d-flex align-items-center mb-1';
-                el.innerHTML = '<i class="bi ' + (ok ? 'bi-check-circle-fill' : 'bi-exclamation-triangle-fill') + ' me-2"></i>' +
-                    '<strong>' + esc(model) + '</strong>&nbsp;' + (ok ? 'cached successfully' : 'cache failed');
-                setTimeout(function() { el.remove(); }, 10000);
-                refreshStatus();
-            }
-        })
-        .catch(function() {
-            setTimeout(function() { pollCacheManual(pullId, model); }, 3000);
-        });
-}
-
-function cacheAllModels() {
-    if (!dashRequireWrite()) return;
-    var btn = document.getElementById('btn-cache-all');
-    if (!btn) return;
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Caching\u2026';
-    var rows = document.querySelectorAll('#models-table tbody tr[data-model]');
-    var models = [];
-    rows.forEach(function(row) { models.push(row.dataset.model); });
-
-    var idx = 0;
-    function cacheNext() {
-        if (idx >= models.length) {
-            btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Done';
-            setTimeout(function() {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="bi bi-archive me-1"></i>Cache all models';
-            }, 3000);
-            return;
-        }
-        var model = models[idx++];
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Caching ' + esc(idx) + '/' + esc(models.length);
-        fetch('/api/cache/model', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({model: model})
-        })
-        .then(function(r) { return r.json(); })
-        .then(function(data) {
-            showPullBanner(data.pull_id, model, 'pulling', 0, 0, 0, 'caching\u2026');
-            _trackedPulls[data.pull_id] = {model: model, btn: null};
-            pollPull(data.pull_id);
-            cacheNext();
-        })
-        .catch(function() { cacheNext(); });
-    }
-    cacheNext();
-}
-
-function formatBytes(bytes) {
-    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + ' GB';
-    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
-    return Math.round(bytes / 1024) + ' KB';
 }
 
 document.addEventListener('click', function(e) {

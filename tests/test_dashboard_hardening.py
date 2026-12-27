@@ -78,8 +78,6 @@ def test_dashboard_template_escapes_interpolated_data() -> None:
         "esc(p.model_name)",
         "esc(p.provider_name)",
         "esc(a.url)",
-        "esc(md.name)",
-        "esc(b.label)",
         "esc(status)",
         "esc(model)",
         "esc(err.message || 'Failed')",

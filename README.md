@@ -17,12 +17,11 @@ Everything lives in the `llama_router` package under `src/`:
 
 | Part | What it does |
 |------|--------------|
-| `__main__.py` | Starts the dashboard, Ollama API, OpenAI API and registry cache servers and shuts them down cleanly |
+| `__main__.py` | Starts the dashboard, Ollama API and OpenAI API servers and shuts them down cleanly |
 | `config.py` | Settings from `LLAMA_ROUTER_*` environment variables |
 | `api/` | Ollama-compatible API (port 11434), decisions API and the hub's worker socket |
 | `llamacpp_api/` | OpenAI-compatible API (port 8080) |
 | `dashboard/` and `templates/` | Web dashboard (port 80): providers, models, benchmarks, chat, users, sign-in and OIDC |
-| `registry_cache/` | Pull-through cache for Ollama model downloads (port 9200) |
 | `worker_link/` | Hub and worker links over one outbound WebSocket |
 | `shared_port.py` | Serves the APIs on the dashboard port too, when enabled |
 | `provider_manager.py`, `probe.py` | Provider lifecycle: discovery, probing, health checks |
@@ -55,7 +54,6 @@ Everything lives in the `llama_router` package under `src/`:
 - **Model Fallbacks** — Configure cascading fallback models so requests are transparently rerouted when a model is unavailable
 - **API Key Routing Policies** — Per-key balanced/latency/throughput/chaos routing, fallback control, and optional model-to-provider pinning
 - **Hub and Worker Links** — Member routers dial out to a hub over one WebSocket and serve its jobs, with no inbound ports or VPN
-- **OCI Registry Cache** — Built-in pull-through cache for Ollama model downloads, serving cached layers at LAN speed
 
 ## Routing
 
@@ -790,6 +788,19 @@ one quant. Split GGUF files work through a shared volume but cannot be pushed
 to Ollama. Set `HF_TOKEN` for gated or private repositories and `HF_ENDPOINT`
 for a mirror; see `.env.example` for the full list of variables the CLI reads.
 
+## Pulling Ollama Models
+
+An Ollama provider's page has a **Pull Model** box, which asks that Ollama
+server to download a model from its registry. It also offers the models your
+other Ollama providers have.
+
+Versions before 0.36 could route pulls through a built-in cache of the Ollama
+registry. Upgrading leaves its files alone; once you have no use for them,
+delete the `model_cache` directory from the data volume. Ollama still stores
+models pulled through it as `host:9200/library/name`. The router shows and
+routes them as `name`, as long as `LLAMA_ROUTER_CACHE_EXTERNAL_HOST` (and
+`LLAMA_ROUTER_CACHE_PORT`, if you changed it) stay set as they were.
+
 ## Health Check
 
 The dashboard port answers `GET /healthz` with `{"status": "ok"}` whenever the process is up, with no sign-in and no database work. The production compose file's health check uses it.
@@ -851,40 +862,6 @@ The tool applies Alembic on the target, truncates all application tables (not `a
 
 You can pass `postgresql+asyncpg://…` and it will be rewritten to `postgresql+psycopg://…` for the sync copy step.
 
-### OCI Registry Cache
-
-The cache acts as a pull-through proxy for the Ollama model registry (`registry.ollama.ai`). When enabled, model pulls are routed through the cache so that large blob layers are stored locally on first download. Subsequent pulls of the same model — on any provider — are served from the local cache at LAN speed instead of re-downloading from the internet.
-
-Set `LLAMA_ROUTER_CACHE_EXTERNAL_HOST` to the host or IP your Ollama backends reach this machine on; without it the cache only works for Ollama on the same machine. The `CACHE_*` variables are in [docs/configuration.md](docs/configuration.md#ollama-registry-cache).
-
-#### How the cache works
-
-1. You pull a model through the dashboard or the Ollama API (e.g. `llama3:8b`).
-2. llama-router rewrites the pull request so Ollama fetches layers from `http://<cache-external-host>:9200/...` instead of `registry.ollama.ai`.
-3. The cache checks its local blob store (content-addressed by SHA256 digest):
-   - **Cache hit** — the blob is streamed directly from disk at LAN speed.
-   - **Cache miss** — the blob is fetched from the upstream registry, streamed to the Ollama client, and simultaneously saved to disk for future requests.
-4. Manifests are cached with a configurable TTL (default 10 days). Blobs never expire because they are immutable content-addressed data.
-
-#### Requirements
-
-- The cache runs as an HTTP server on port 9200 (configurable). It has no authentication of its own, so by default it binds `127.0.0.1` and `docker-compose.prod.yaml` does not publish the port. To serve Ollama backends on your LAN, set `LLAMA_ROUTER_CACHE_HOST=0.0.0.0`, publish `9200:9200` (for example in a `docker-compose.override.yaml`) and firewall it to the LAN; never expose it to the internet. `LLAMA_ROUTER_CACHE_TOKEN` can require a bearer token, but stock Ollama cannot send one, so it only helps behind a reverse proxy that adds the header.
-- Every blob is checked against its sha256 digest while it downloads and discarded on a mismatch. `LLAMA_ROUTER_CACHE_MAX_BYTES` caps the blob store, evicting least recently used blobs.
-- Manifests are stored as `manifests/<name>/_refs/<tag>` (for example `manifests/library/llama3.2/_refs/latest`). Older versions used a flat `library_llama3.2` directory; `library/` manifests are moved over at startup, others are dropped and fetched again on the next pull. Blobs are kept.
-- In Docker, the cache directory should be on a persistent volume with enough space for the models you pull (models range from ~2 GB to ~200+ GB).
-
-#### Disabling the cache
-
-Set `LLAMA_ROUTER_CACHE_ENABLED=false` to disable the cache entirely. Pulls will go directly to the upstream registry as usual.
-
-#### Clearing the cache
-
-Use the **Cache** tab on the dashboard, or call the API directly:
-
-```bash
-curl -X POST http://localhost/api/cache/clear
-```
-
 ## Running it
 
 ### With Docker
@@ -897,7 +874,7 @@ docker compose -f docker-compose.prod.yaml up -d
 
 Before the first start, set `LLAMA_ROUTER_ADMIN_USERNAME` and `LLAMA_ROUTER_ADMIN_PASSWORD` (at least 8 characters) in `.env`: llama-router creates that administrator at startup when there are no dashboard accounts yet. There is no way to create the first account from the web; until one exists the dashboard only shows a page asking for these variables. Once any account exists they are ignored, so you can remove them.
 
-Open http://localhost, sign in and add your backends. The database, the registry cache and Hugging Face downloads live on the `llama-router-data` volume at `/app/data`. Set `APP_VERSION=0.21.0` to pin a release instead of `latest`.
+Open http://localhost, sign in and add your backends. The database and Hugging Face downloads live on the `llama-router-data` volume at `/app/data`. Set `APP_VERSION=0.21.0` to pin a release instead of `latest`.
 
 The container runs as user 10001 with a read-only root filesystem and no capabilities. A data volume created by an image older than 0.22 is owned by root; give it to the new user once:
 

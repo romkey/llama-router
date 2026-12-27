@@ -19,7 +19,6 @@ from fastapi.responses import (
 from ... import hf_download
 from ...background import spawn
 from ...client_address import client_ip
-from ...config import settings
 from ...httpx_errors import describe_httpx_error
 from ...models import RequestLog
 from .. import deps
@@ -30,7 +29,6 @@ router = APIRouter()
 
 
 _active_pulls: dict[str, dict] = {}
-_active_fill_pulls: dict[str, dict] = {}
 
 
 async def _pull_one_ollama(
@@ -40,7 +38,6 @@ async def _pull_one_ollama(
     total: int,
     model: str,
     pull_api: str,
-    cache_url: str | None,
     pm: Any,
     db: Any,
     pull_entry: dict,
@@ -90,7 +87,6 @@ async def _pull_one_ollama(
         client = pm.get_ollama_client(pid)
         await client.pull_model(
             model,
-            cache_registry_url=cache_url,
             progress_callback=_on_progress,
         )
         await pm.refresh_provider(pid)
@@ -164,27 +160,9 @@ async def _pull_one_ollama(
         await db.save_request_log(RequestLog(**log_kw))
 
 
-def _cache_registry_url() -> str | None:
-    """Return the cache registry URL if cache is enabled, else None.
-
-    Uses cache_external_host (the address backends can reach) rather than
-    cache_host (the bind address).
-    """
-    if not settings.cache_enabled:
-        return None
-    host = settings.cache_external_host
-    if not host:
-        logger.warning(
-            "LLAMA_ROUTER_CACHE_EXTERNAL_HOST is not set — cache pulls will "
-            "use 127.0.0.1 which only works if Ollama runs on the same host"
-        )
-        host = "127.0.0.1"
-    return f"http://{host}:{settings.cache_port}"
-
-
 @router.post("/api/pull")
 async def api_pull_model(request: Request):
-    """Start a pull as a background task and return immediately."""
+    """Pull a model on one Ollama provider, as a background task."""
     body = await deps.json_body(request)
     model = body.get("model")
     provider_id = body.get("provider_id")
@@ -199,35 +177,26 @@ async def api_pull_model(request: Request):
             detail="pulling over the OpenAI API is not supported; use ollama",
         )
 
+    try:
+        pid = int(provider_id)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail="provider_id must name one provider"
+        ) from exc
+
     pm = deps.get_pm()
     pull_id = str(uuid.uuid4())
-
-    if provider_id is not None:
-        try:
-            provider_ids = [int(provider_id)]
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid provider_id") from exc
-    else:
-        infos = await pm.list_provider_infos()
-        provider_ids = [
-            i.provider.id
-            for i in infos
-            if i.provider.is_ollama
-            and not i.provider.lacks("/api/pull")
-            and i.provider.id is not None
-        ]
 
     _active_pulls[pull_id] = {
         "model": model,
         "pull_api": pull_api,
-        "provider_ids": provider_ids,
+        "provider_ids": [pid],
         "status": "pulling",
         "completed": [],
         "failed": [],
         "progress": "",
     }
 
-    cache_url = _cache_registry_url()
     db = deps.get_db()
     source_ip = client_ip(request)
 
@@ -235,27 +204,20 @@ async def api_pull_model(request: Request):
 
     async def _run_pull():
         pull_entry = _active_pulls[pull_id]
-        n = len(provider_ids)
         try:
-            await asyncio.gather(
-                *[
-                    _pull_one_ollama(
-                        pid=pid,
-                        idx=i,
-                        total=n,
-                        model=model,
-                        pull_api=pull_api,
-                        cache_url=cache_url,
-                        pm=pm,
-                        db=db,
-                        pull_entry=pull_entry,
-                        progress_lock=progress_lock,
-                        source_ip=source_ip,
-                        log_endpoint="/api/pull",
-                        request_meta=f"pull_api={pull_api}",
-                    )
-                    for i, pid in enumerate(provider_ids)
-                ]
+            await _pull_one_ollama(
+                pid=pid,
+                idx=0,
+                total=1,
+                model=model,
+                pull_api=pull_api,
+                pm=pm,
+                db=db,
+                pull_entry=pull_entry,
+                progress_lock=progress_lock,
+                source_ip=source_ip,
+                log_endpoint="/api/pull",
+                request_meta=f"pull_api={pull_api}",
             )
         finally:
             async with progress_lock:
@@ -546,105 +508,6 @@ async def api_pull_status(pull_id: str):
     )
 
 
-@router.post("/api/pulls/fill-missing")
-async def api_fill_missing_pulls():
-    """Pull missing models to all Ollama-capable providers."""
-    pm = deps.get_pm()
-    cache_url = _cache_registry_url()
-
-    infos = await pm.list_provider_infos()
-    all_model_names = sorted({m.name for info in infos for m in info.models})
-
-    provider_missing: dict[int, list[str]] = {}
-    provider_names: dict[int, str] = {}
-    for info in infos:
-        provider = info.provider
-        if not provider.is_ollama or provider.lacks("/api/pull") or provider.id is None:
-            continue
-        existing_ollama = {m.name for m in info.models}
-        missing = [name for name in all_model_names if name not in existing_ollama]
-        if missing:
-            provider_missing[provider.id] = missing
-            provider_names[provider.id] = provider.name
-
-    job_id = str(uuid.uuid4())
-    total = sum(len(v) for v in provider_missing.values())
-    _active_fill_pulls[job_id] = {
-        "status": "running",
-        "total": total,
-        "completed": 0,
-        "failed": 0,
-        "progress": "starting…",
-        "errors": [],
-    }
-
-    async def _run() -> None:
-        job = _active_fill_pulls[job_id]
-        lock = asyncio.Lock()
-
-        async def _run_provider(pid: int, models: list[str]) -> None:
-            pname = provider_names.get(pid, str(pid))
-            try:
-                client = pm.get_ollama_client(pid)
-            except Exception as exc:
-                async with lock:
-                    job["failed"] += len(models)
-                    job["errors"].append(f"{pname}: no ollama client ({exc})")
-                return
-
-            for idx, model in enumerate(models, start=1):
-                async with lock:
-                    job["progress"] = f"{pname}: pulling {idx}/{len(models)} {model}"
-                try:
-                    await client.pull_model(model, cache_registry_url=cache_url)
-                    async with lock:
-                        job["completed"] += 1
-                except Exception as exc:
-                    async with lock:
-                        job["failed"] += 1
-                        if len(job["errors"]) < 20:
-                            job["errors"].append(f"{pname} {model}: {exc}")
-            try:
-                await pm.refresh_provider(pid)
-            except Exception:
-                logger.exception(
-                    "Refresh failed after bulk pull for provider %s", pname
-                )
-
-        try:
-            await asyncio.gather(
-                *[
-                    _run_provider(pid, models)
-                    for pid, models in provider_missing.items()
-                ]
-            )
-            job["status"] = "done"
-            job["completed_at"] = time.monotonic()
-            if total == 0:
-                job["progress"] = "No missing ollama models to pull."
-            else:
-                job["progress"] = (
-                    f"Done: {job['completed']} pulled, {job['failed']} failed."
-                )
-        except Exception as exc:
-            job["status"] = "failed"
-            job["completed_at"] = time.monotonic()
-            job["progress"] = "Bulk pull failed."
-            job["errors"].append(str(exc))
-            logger.exception("Bulk fill-missing pull job failed")
-
-    spawn(_run())
-    return JSONResponse({"job_id": job_id, "status": "running"})
-
-
-@router.get("/api/pulls/fill-missing/{job_id}")
-async def api_fill_missing_pulls_status(job_id: str):
-    job = _active_fill_pulls.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Pull fill job not found")
-    return JSONResponse({"job_id": job_id, **job})
-
-
 @router.post("/providers/{provider_id}/pull")
 async def pull_model_legacy(provider_id: int, model: str = Form(...)):
     """Legacy form-based pull — redirects immediately, pull runs in background."""
@@ -659,7 +522,6 @@ async def pull_model_legacy(provider_id: int, model: str = Form(...)):
         "failed": [],
         "progress": "",
     }
-    cache_url = _cache_registry_url()
     progress_lock = asyncio.Lock()
 
     async def _run():
@@ -671,7 +533,6 @@ async def pull_model_legacy(provider_id: int, model: str = Form(...)):
                 total=1,
                 model=model,
                 pull_api="auto",
-                cache_url=cache_url,
                 pm=pm,
                 db=db,
                 pull_entry=pull_entry,
@@ -687,61 +548,3 @@ async def pull_model_legacy(provider_id: int, model: str = Form(...)):
 
     spawn(_run())
     return RedirectResponse(url=_provider_url(provider_id), status_code=303)
-
-
-@router.post("/models/pull-all")
-async def pull_model_all_legacy(model: str = Form(...)):
-    """Legacy form-based pull-all — redirects immediately, pull runs in background."""
-    pm = deps.get_pm()
-    db = deps.get_db()
-    infos = await pm.list_provider_infos()
-    provider_ids = [
-        i.provider.id
-        for i in infos
-        if i.provider.is_ollama
-        and not i.provider.lacks("/api/pull")
-        and i.provider.id is not None
-    ]
-    pull_id = str(uuid.uuid4())
-    _active_pulls[pull_id] = {
-        "model": model,
-        "provider_ids": provider_ids,
-        "status": "pulling",
-        "completed": [],
-        "failed": [],
-        "progress": "",
-    }
-    cache_url = _cache_registry_url()
-    progress_lock = asyncio.Lock()
-
-    async def _run():
-        pull_entry = _active_pulls[pull_id]
-        n = len(provider_ids)
-        try:
-            await asyncio.gather(
-                *[
-                    _pull_one_ollama(
-                        pid=pid,
-                        idx=i,
-                        total=n,
-                        model=model,
-                        pull_api="auto",
-                        cache_url=cache_url,
-                        pm=pm,
-                        db=db,
-                        pull_entry=pull_entry,
-                        progress_lock=progress_lock,
-                        source_ip=None,
-                        log_endpoint="/api/pull",
-                        request_meta=None,
-                    )
-                    for i, pid in enumerate(provider_ids)
-                ]
-            )
-        finally:
-            async with progress_lock:
-                pull_entry["status"] = "done"
-                pull_entry["completed_at"] = time.monotonic()
-
-    spawn(_run())
-    return RedirectResponse(url="/#models-pane", status_code=303)

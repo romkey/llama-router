@@ -1,12 +1,10 @@
-"""Dashboard and sidecar load: bulk reads, listings from routing inputs, blob
-writes off the event loop, per-scope affinity eviction, one deadline timer."""
+"""Dashboard and sidecar load: bulk reads, listings from routing inputs,
+per-scope affinity eviction, one deadline timer."""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,7 +22,6 @@ from llama_router.models import (
     ProviderStatus,
 )
 from llama_router.provider_manager import ProviderManager
-from llama_router.registry_cache import app as cache_app
 from llama_router.router import Router
 from llama_router.routing_table import load_inputs
 
@@ -122,42 +119,6 @@ async def test_listing_reads_the_routing_inputs(
 async def test_listing_without_a_router_reads_the_database(db: Database) -> None:
     await _provider(db, "a", ("m1",))
     assert [m["name"] for m in await listed_models(db, None)] == ["m1"]
-
-
-# --- registry cache blob writes ----------------------------------------------
-
-
-async def test_blob_writer_buffers_and_hashes_in_a_thread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(cache_app, "FLUSH_SIZE", 10)
-    hops = 0
-    real = asyncio.to_thread
-
-    async def counting(fn: Any, *args: Any) -> Any:
-        nonlocal hops
-        hops += 1
-        return await real(fn, *args)
-
-    monkeypatch.setattr(asyncio, "to_thread", counting)
-    chunks = [b"abcd"] * 7  # 28 bytes: flushes at 12 and 24, then 4 at the end
-    path = tmp_path / "blob.tmp"
-    async with cache_app._BlobWriter(path) as writer:
-        for c in chunks:
-            await writer.write(c)
-        digest = await writer.digest()
-    data = b"".join(chunks)
-    assert path.read_bytes() == data
-    assert digest == f"sha256:{hashlib.sha256(data).hexdigest()}"
-    assert hops == 5  # open, three writes, close
-
-
-async def test_blob_writer_refuses_writes_after_close(tmp_path: Path) -> None:
-    writer = cache_app._BlobWriter(tmp_path / "blob.tmp")
-    async with writer:
-        await writer.write(b"x")
-    with pytest.raises(RuntimeError):
-        await writer.digest()
 
 
 # --- session affinity ---------------------------------------------------------

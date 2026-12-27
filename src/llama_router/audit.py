@@ -126,7 +126,7 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     "providers.edit_address": ("provider.address_update", "provider"),
     "providers.remove_address": ("provider.address_remove", "provider"),
     "providers.toggle_preferred": ("provider.address_preferred", "provider"),
-    # Benchmarks, pulls and the cache
+    # Benchmarks and pulls
     "benchmarks.api_start_benchmark": ("benchmark.start", "provider"),
     "benchmarks.benchmark_model": ("benchmark.start", "provider"),
     "benchmarks.delete_benchmark": ("benchmark.delete", "benchmark"),
@@ -137,12 +137,7 @@ ACTIONS: dict[str, tuple[str, str | None]] = {
     "benchmarks.api_fill_missing_benchmarks": ("benchmark.fill_missing", "system"),
     "pulls.api_pull_model": ("model.pull", "provider"),
     "pulls.api_hf_pull": ("model.pull", "provider"),
-    "pulls.api_fill_missing_pulls": ("model.pull_missing", "system"),
     "pulls.pull_model_legacy": ("model.pull", "provider"),
-    "pulls.pull_model_all_legacy": ("model.pull_all", "model"),
-    "cache.api_cache_toggle": ("system.registry_cache", "system"),
-    "cache.api_cache_clear": ("cache.clear", "system"),
-    "cache.api_cache_model": ("cache.model", "model"),
     # Models: fallbacks, aliases, groups, routing
     "model_aliases.set_fallback": ("model.fallback_set", "model"),
     "model_aliases.remove_fallback": ("model.fallback_remove", "model"),
