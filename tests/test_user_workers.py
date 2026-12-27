@@ -365,6 +365,12 @@ async def test_withdrawing_an_offer_keeps_the_registration_notice(hub: Any) -> N
     share = f"/api/my-workers/{wid}/sharing"
     await c.post(share, headers=_as(ann), json={"shared": False})
     assert [w["id"] for w in await db.list_worker_notices()] == [wid]
+    # Once the registration was emailed, a withdrawn offer leaves no news.
+    await db.clear_worker_notice(wid, SHARING_PRIVATE)
+    await c.post(share, headers=_as(ann), json={"shared": True})
+    assert [w["id"] for w in await db.list_worker_notices()] == [wid]
+    await c.post(share, headers=_as(ann), json={"shared": False})
+    assert await db.list_worker_notices() == []
     # An administrator who decides on an offer knows about the worker.
     await c.post(share, headers=_as(ann), json={"shared": True})
     decide = f"/api/workers/{wid}/sharing"
@@ -512,9 +518,7 @@ async def test_admins_are_emailed_once(
     # Offering it is news again.
     worker = await db.get_worker(wid)
     assert worker is not None
-    await pm.set_worker_sharing(
-        worker, SHARING_REQUESTED, expected=(SHARING_PRIVATE,), notify_admins=True
-    )
+    await pm.set_worker_sharing(worker, SHARING_REQUESTED, expected=(SHARING_PRIVATE,))
     # Told about it as it was before: the offer is still news.
     await db.clear_worker_notice(wid, SHARING_PRIVATE)
     assert await notices.send_pending() == 1

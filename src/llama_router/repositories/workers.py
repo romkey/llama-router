@@ -7,8 +7,12 @@ from typing import Any
 
 from ..db_events import CHANGE_PROVIDERS
 from ..db_sql import cursor_rowcount, qmark
-from ..models import SHARING_APPROVED, SHARING_PRIVATE
+from ..models import SHARING_APPROVED, SHARING_PRIVATE, SHARING_REQUESTED
 from .base import Repository
+
+# workers.notice_pending: what admins are still to be emailed about (0: nothing).
+NOTICE_REGISTERED = 1
+NOTICE_OFFER = 2
 
 
 class WorkerRepository(Repository):
@@ -39,7 +43,7 @@ class WorkerRepository(Repository):
                 token_expires_at,
                 owner_user_id,
                 sharing,
-                int(notify_admins),
+                NOTICE_REGISTERED if notify_admins else 0,
             ),
         )
 
@@ -65,21 +69,25 @@ class WorkerRepository(Repository):
         sharing: str,
         *,
         expected: tuple[str, ...],
-        notify_admins: bool | None = False,
     ) -> bool:
         """Move a user's worker to *sharing* if it is in one of the *expected*
         states now, and show or hide its providers to match, both or neither.
-        False when it was in another state (or is gone). *notify_admins* sets
-        or clears the pending email about it; None leaves it as it is."""
+        False when it was in another state (or is gone).
+
+        Admins are to be emailed about an offer; taking it back drops that
+        but not a registration they have yet to hear of, and their own
+        decision is no news."""
         marks = ", ".join("?" for _ in expected)
         sf = self._require_session_factory()
         async with sf() as session, session.begin():
             stmt, bind = qmark(
                 "UPDATE workers SET sharing = ?, "  # noqa: S608 - placeholders only; values are bound
-                "notice_pending = COALESCE(?, notice_pending) "
+                "notice_pending = CASE WHEN ? = 1 AND notice_pending = 1 "
+                "THEN 1 ELSE ? END "
                 f"WHERE id = ? AND owner_user_id IS NOT NULL AND sharing IN ({marks})",
                 sharing,
-                None if notify_admins is None else int(notify_admins),
+                int(sharing in (SHARING_REQUESTED, SHARING_PRIVATE)),
+                NOTICE_OFFER if sharing == SHARING_REQUESTED else 0,
                 worker_id,
                 *expected,
             )

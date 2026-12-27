@@ -113,17 +113,13 @@ class WorkerSync:
         sharing: str,
         *,
         expected: tuple[str, ...],
-        notify_admins: bool | None = False,
     ) -> bool:
         """See ``WorkerRepository.set_worker_sharing``. Under the worker's
         lock, so a provider list being applied cannot add a provider with the
         visibility the worker had before."""
         async with self._worker_lock(int(worker["provider_id"])):
             return await self._db.set_worker_sharing(
-                int(worker["id"]),
-                sharing,
-                expected=expected,
-                notify_admins=notify_admins,
+                int(worker["id"]), sharing, expected=expected
             )
 
     def _worker_lock(self, provider_id: int) -> asyncio.Lock:

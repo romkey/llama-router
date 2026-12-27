@@ -173,8 +173,6 @@ async def share_my_worker(worker_id: int, request: Request) -> JSONResponse:
         worker,
         sharing,
         expected=expected,
-        # Taking an offer back keeps a registration not emailed about yet.
-        notify_admins=None if not shared else sharing == SHARING_REQUESTED,
     )
     if not changed:
         # Already offered (or already private): nothing to do.
