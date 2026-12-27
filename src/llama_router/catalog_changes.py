@@ -48,9 +48,28 @@ class CatalogChange:
     previous_name: str | None = None
 
 
+def _in_order(renames: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The (old, new) *renames* seen at once, ordered so that each new name is
+    free by its turn; names that were swapped go through a stand-in."""
+    left, out = list(renames), []
+    while left:
+        taken = {old for old, _ in left}
+        step = next((r for r in left if r[1] not in taken), None)
+        if step is None:
+            old, new = left.pop(0)
+            stand_in = f"{old} -> {new}"
+            out.append((old, stand_in))
+            left.append((stand_in, new))
+        else:
+            left.remove(step)
+            out.append(step)
+    return out
+
+
 def diff(old: Snapshot, new: Snapshot) -> list[CatalogChange]:
-    """The changes from *old* to *new*, removals first, so a provider that was
-    deleted and added again under its name nets out in a summary."""
+    """The changes from *old* to *new*: removals first, so a provider that was
+    deleted and added again under its name nets out in a summary, then
+    renames, so that every later change goes by the new names."""
     out: list[CatalogChange] = []
     for key, p in old.items():
         if key not in new:
@@ -58,18 +77,20 @@ def diff(old: Snapshot, new: Snapshot) -> list[CatalogChange]:
                 CatalogChange(MODEL_REMOVED, p["name"], m) for m in sorted(p["models"])
             ]
             out.append(CatalogChange(PROVIDER_REMOVED, p["name"]))
+    renames = [
+        (old[key]["name"], p["name"])
+        for key, p in new.items()
+        if key in old and old[key]["name"] != p["name"]
+    ]
+    out += [
+        CatalogChange(PROVIDER_RENAMED, name, previous_name=before)
+        for before, name in _in_order(renames)
+    ]
     for key, p in new.items():
         name = p["name"]
-        before = old.get(key)
-        if before is None:
+        if key not in old:
             out.append(CatalogChange(PROVIDER_ADDED, name))
-            had: set[str] = set()
-        else:
-            had = set(before["models"])
-            if before["name"] != name:
-                out.append(
-                    CatalogChange(PROVIDER_RENAMED, name, previous_name=before["name"])
-                )
+        had = set(old[key]["models"]) if key in old else set()
         has = set(p["models"])
         out += [CatalogChange(MODEL_REMOVED, name, m) for m in sorted(had - has)]
         out += [CatalogChange(MODEL_ADDED, name, m) for m in sorted(has - had)]
@@ -109,6 +130,8 @@ class ProviderSummary:
 def summarize(changes: Iterable[CatalogChange]) -> list[ProviderSummary]:
     """The net change per provider, sorted by name; *changes* oldest first."""
     by_name: dict[str, ProviderSummary] = {}
+    # Providers whose name another one has since taken.
+    displaced: list[ProviderSummary] = []
     for c in changes:
         if c.kind == PROVIDER_RENAMED and c.previous_name:
             p = by_name.pop(c.previous_name, None) or ProviderSummary(c.previous_name)
@@ -116,6 +139,8 @@ def summarize(changes: Iterable[CatalogChange]) -> list[ProviderSummary]:
             p.name = c.provider
             if p.status != "added":
                 p.previous_name = original if original != c.provider else None
+            if c.provider in by_name:
+                displaced.append(by_name[c.provider])
             by_name[c.provider] = p
             continue
         p = by_name.setdefault(c.provider, ProviderSummary(c.provider))
@@ -129,7 +154,8 @@ def summarize(changes: Iterable[CatalogChange]) -> list[ProviderSummary]:
         elif c.model is not None:
             p.model(c.model, c.kind == MODEL_ADDED)
     return sorted(
-        (p for p in by_name.values() if p.changed), key=lambda p: p.name.lower()
+        (p for p in (*by_name.values(), *displaced) if p.changed),
+        key=lambda p: p.name.lower(),
     )
 
 
