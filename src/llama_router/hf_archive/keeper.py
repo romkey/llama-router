@@ -99,6 +99,9 @@ class Keeper:
                 self._asking = repo
                 try:
                     await self._check_repo(repo)
+                except Exception:
+                    # Go on to the other models, and to the files.
+                    logger.exception("Checking %s in the archive failed", repo)
                 finally:
                     self._asking = None
             before = time.time() - (0 if everything else RECHECK_AFTER_SECONDS)
@@ -271,6 +274,7 @@ class Keeper:
         try:
             return await asyncio.to_thread(self.store.remove, repo, commit)
         finally:
+            self.archive.deletions[repo] += 1
             self.archive.deleting.discard(repo)
             self.archive.forget_answers()
 

@@ -22,9 +22,10 @@ from llama_router.dashboard import deps
 from llama_router.dashboard.auth_core import AUTH_COOKIE, hash_password, sign_session
 from llama_router.dashboard.middleware import invalidate_dashboard_user_count_cache
 from llama_router.database import Database
+from llama_router.hf_archive import store as store_mod
 from llama_router.hf_archive.hub import HubError
 from llama_router.hf_archive.keeper import BusyError, Keeper
-from llama_router.hf_archive.store import Entry, NotArchivedError
+from llama_router.hf_archive.store import Entry, NotArchivedError, hasher_for
 from llama_router.provider_secrets import session_signing_key
 from tests.test_hf_archive import (
     BIG,
@@ -244,6 +245,50 @@ async def test_pinned_version_is_not_deleted(rig: Rig, keeper: Keeper) -> None:
     assert (await rig.get(CONFIG_URL)).content == CONFIG
 
 
+async def test_pin_survives_deleting_the_branchs_own_version(
+    rig: Rig, keeper: Keeper
+) -> None:
+    await rig.get(CONFIG_URL)
+    await rig.get(BIG_URL)
+    await drain()
+    rig.hub.commits[C2] = {"config.json": b"other branch", "q/big.gguf": BIG}
+    await rig.get(f"/{REPO}/resolve/{C2}/config.json")
+    await drain()
+    await keeper.pin(REPO, "main", C2)
+    await keeper.remove(REPO, C1)
+    assert (await model(keeper))["pins"] == {"main": C2}
+    assert (await rig.get(CONFIG_URL)).content == b"other branch"
+
+
+async def test_pinned_branch_never_means_another_version(
+    rig: Rig, keeper: Keeper
+) -> None:
+    await rig.get(BIG_URL)
+    await drain()
+    await update_upstream(rig, {"config.json": b"new", "q/big.gguf": BIG[::-1]})
+    await rig.get(CONFIG_URL)
+    await drain()
+    await keeper.pin(REPO, "main", C2)
+    rig.hub.down = True
+    assert (await rig.get(BIG_URL)).status_code == 502
+
+
+async def test_client_that_knew_a_model_before_it_was_deleted(
+    rig: Rig, keeper: Keeper
+) -> None:
+    await rig.get(CONFIG_URL)
+    await drain()
+    snap = await rig.archive.resolve(REPO, "main", None)
+    await keeper.remove(REPO, None)
+    with pytest.raises(HubError) as refused:
+        await rig.archive.download(snap, snap.files["q/big.gguf"], None)
+    assert refused.value.status == 503
+    rig.archive.store.record_ref(REPO, "main", C1)
+    assert not (rig.root / "models" / REPO).exists()
+    # Asking anew records it again.
+    assert (await rig.get(BIG_URL)).content == BIG
+
+
 async def test_model_being_downloaded_is_not_deleted(rig: Rig, keeper: Keeper) -> None:
     rig.hub.gate = asyncio.Event()
     keeper.archive_all(REPO)
@@ -318,6 +363,51 @@ async def test_check_sets_damaged_files_aside_and_they_are_fetched_again(
     assert overview["models"][0]["versions"][0]["files_archived"] == 1
     assert (await rig.get(BIG_URL)).content == BIG
     assert rig.hub.downloads() == 3
+
+
+async def test_check_goes_on_after_trouble_with_one_model(
+    rig: Rig, keeper: Keeper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.get(BIG_URL)
+    await drain()
+    (rig.root / "blobs" / sha256(BIG)).write_bytes(bytes(len(BIG)))
+
+    def refuse(*_args: object) -> None:
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(rig.archive.store, "set_status", refuse)
+    await keeper.check(everything=True)
+    assert (await keeper.overview())["damaged"] == 1
+
+
+async def test_check_leaves_a_file_that_was_just_replaced(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.get(BIG_URL)
+    await drain()
+    store, oid = rig.archive.store, sha256(BIG)
+    store.blob_path(oid).write_bytes(bytes(len(BIG)))
+
+    def replaced_meanwhile(oid: str, size: int) -> Any:
+        store.part_path(oid).write_bytes(BIG)
+        store.commit_part(oid)
+        return hasher_for(oid, size)
+
+    monkeypatch.setattr(store_mod, "hasher_for", replaced_meanwhile)
+    assert store.check_blob(oid)
+    assert store.blob_path(oid).read_bytes() == BIG
+    assert store.damaged() == 0
+
+
+async def test_blob_that_disappears_while_being_listed(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.get(BIG_URL)
+    await drain()
+    blobs = [rig.root / "blobs" / sha256(BIG), rig.root / "blobs" / ("0" * 64)]
+    monkeypatch.setattr(Path, "iterdir", lambda _self: iter(blobs))
+    assert rig.archive.store.used_bytes() == len(BIG)
+    assert rig.archive.store.blobs_to_check(time.time() + 10) == [sha256(BIG)]
 
 
 async def test_unreadable_file_does_not_stop_the_check(

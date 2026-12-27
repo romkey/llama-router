@@ -290,6 +290,8 @@ class ArchiveStore:
         """Note that *ref* now means *commit*; earlier commits stay listed."""
         path = self._ref_path(repo, ref)
         with self._links:
+            if not self.recorded(repo, commit):
+                return  # deleted meanwhile
             data = self._read_json(path)
             if not isinstance(data, dict):
                 data = {"ref": ref, "history": []}
@@ -335,7 +337,7 @@ class ArchiveStore:
         not in the archive."""
         path = self.file_path(repo, commit, entry.path)
         with self._links:
-            if not self.has_blob(entry):
+            if not self.has_blob(entry) or not self.recorded(repo, commit):
                 return False
             if not path.is_symlink():
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -360,7 +362,8 @@ class ArchiveStore:
         with part.open("rb") as fh:
             os.fsync(fh.fileno())
         part.chmod(0o644)
-        part.replace(self.blob_path(oid))
+        with self._links:
+            part.replace(self.blob_path(oid))
 
     def discard_part(self, oid: str) -> None:
         self.part_path(oid).unlink(missing_ok=True)
@@ -399,6 +402,10 @@ class ArchiveStore:
             with contextlib.suppress(InvalidNameError):
                 found.append(validate_repo(repo))
         return sorted(found, key=str.lower)
+
+    def recorded(self, repo: str, commit: str) -> bool:
+        """Whether the version is on disk, not only remembered."""
+        return (self._commit_dir(repo, commit) / "info.json").is_file()
 
     def commits(self, repo: str) -> list[str]:
         folder = self.repo_dir(repo) / "commits"
@@ -464,7 +471,7 @@ class ArchiveStore:
             history = [
                 h for h in data.get("history") or [] if h.get("commit") != commit
             ]
-            if history:
+            if history or data.get("pinned"):
                 self._write_json(path, {**data, "history": history})
             else:
                 path.unlink(missing_ok=True)
@@ -499,11 +506,10 @@ class ArchiveStore:
         blob counts as checked when it was stored."""
         checked = self._read_json(self.root / "checked.json") or {}
         due = []
-        for blob in (self.root / "blobs").iterdir():
-            if _OID.fullmatch(blob.name):
-                last = checked.get(blob.name) or blob.stat().st_mtime
-                if last < older_than:
-                    due.append((last, blob.name))
+        for name, stat in self._blob_stats():
+            last = checked.get(name) or stat.st_mtime
+            if last < older_than:
+                due.append((last, name))
         return [name for _, name in sorted(due)]
 
     def check_blob(self, oid: str) -> bool:
@@ -512,14 +518,19 @@ class ArchiveStore:
         path = self.blob_path(oid)
         try:
             with path.open("rb") as fh:
-                hasher = hasher_for(oid, os.fstat(fh.fileno()).st_size)
+                read = os.fstat(fh.fileno())
+                hasher = hasher_for(oid, read.st_size)
                 while chunk := fh.read(8 * 1024 * 1024):
                     hasher.update(chunk)
         except FileNotFoundError:
             return True  # deleted meanwhile
         if hasher.hexdigest() != oid:
-            path.replace(self._under("damaged", oid))
-            return False
+            with self._links, contextlib.suppress(FileNotFoundError):
+                # Unless a new download has taken its place meanwhile.
+                if path.stat().st_ino == read.st_ino:
+                    path.replace(self._under("damaged", oid))
+                    return False
+            return True
         checked = self._read_json(self.root / "checked.json") or {}
         checked[oid] = int(time.time())
         self._write_json(self.root / "checked.json", checked)
@@ -530,4 +541,11 @@ class ArchiveStore:
         return sum(1 for _ in folder.iterdir()) if folder.is_dir() else 0
 
     def used_bytes(self) -> int:
-        return sum(p.stat().st_size for p in (self.root / "blobs").iterdir())
+        return sum(stat.st_size for _, stat in self._blob_stats())
+
+    def _blob_stats(self) -> Iterator[tuple[str, os.stat_result]]:
+        for blob in (self.root / "blobs").iterdir():
+            # One may be deleted, or set aside as damaged, meanwhile.
+            with contextlib.suppress(FileNotFoundError):
+                if _OID.fullmatch(blob.name):
+                    yield blob.name, blob.stat()
