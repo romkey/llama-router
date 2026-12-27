@@ -96,6 +96,9 @@
         } else if (data.free_bytes < 2 * data.min_free_bytes) {
             box.append(el('div', 'alert alert-warning', 'The disk is filling up. Archiving stops when less than ' + size(data.min_free_bytes) + ' is free.'));
         }
+        if (data.unreadable) {
+            box.append(el('div', 'alert alert-danger', data.unreadable + ' archived file(s) could not be read at the last check. The disk may be failing; the router log names them.'));
+        }
         if (data.damaged) {
             box.append(el('div', 'alert alert-danger', data.damaged + ' archived file(s) no longer matched their hash and were moved to ' + data.directory + '/damaged. This can be a sign of a failing disk. They are downloaded again when next asked for, if Hugging Face still has them.'));
         }

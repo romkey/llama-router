@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
+import threading
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +24,7 @@ from llama_router.dashboard.middleware import invalidate_dashboard_user_count_ca
 from llama_router.database import Database
 from llama_router.hf_archive.hub import HubError
 from llama_router.hf_archive.keeper import BusyError, Keeper
-from llama_router.hf_archive.store import NotArchivedError
+from llama_router.hf_archive.store import Entry, NotArchivedError
 from llama_router.provider_secrets import session_signing_key
 from tests.test_hf_archive import (
     BIG,
@@ -171,6 +174,55 @@ async def test_deleting_a_version_keeps_files_others_use(
     assert (await rig.get(CONFIG_URL)).content == b"new"
 
 
+async def test_deleting_a_version_keeps_files_another_only_lists(
+    rig: Rig, keeper: Keeper
+) -> None:
+    """Nobody has asked for the weights through the new version yet."""
+    await rig.get(CONFIG_URL)
+    await rig.get(BIG_URL)
+    await drain()
+    await update_upstream(rig, {"config.json": b"new", "q/big.gguf": BIG})
+    await rig.get(CONFIG_URL)
+    await drain()
+    assert (await model(keeper))["versions"][0]["complete"]
+    assert await keeper.remove(REPO, C1) == len(CONFIG)
+    rig.hub.down = True
+    assert (await rig.get(BIG_URL)).content == BIG
+
+
+async def test_no_download_starts_while_a_model_is_deleted(
+    rig: Rig, keeper: Keeper
+) -> None:
+    await rig.get(CONFIG_URL)
+    await drain()
+    rig.archive.deleting.add(REPO)
+    assert (await rig.get(BIG_URL)).status_code == 503
+    with pytest.raises(BusyError):
+        await keeper.remove(REPO, None)
+    rig.archive.deleting.clear()
+    assert (await rig.get(BIG_URL)).content == BIG
+
+
+def test_recording_a_version_while_the_model_is_deleted(rig: Rig) -> None:
+    store = rig.archive.store
+    tree = rig.hub.tree(C1)
+    stop = threading.Event()
+
+    def record() -> None:
+        while not stop.is_set():
+            store.save_snapshot(REPO, C1, {"sha": C1}, tree)
+
+    with ThreadPoolExecutor(1) as pool:
+        recording = pool.submit(record)
+        try:
+            for _ in range(100):
+                with contextlib.suppress(NotArchivedError):
+                    store.remove(REPO)
+        finally:
+            stop.set()
+        recording.result()
+
+
 async def test_deleting_a_model_frees_everything(rig: Rig, keeper: Keeper) -> None:
     await rig.get(CONFIG_URL)
     await rig.get(BIG_URL)
@@ -266,6 +318,28 @@ async def test_check_sets_damaged_files_aside_and_they_are_fetched_again(
     assert overview["models"][0]["versions"][0]["files_archived"] == 1
     assert (await rig.get(BIG_URL)).content == BIG
     assert rig.hub.downloads() == 3
+
+
+async def test_unreadable_file_does_not_stop_the_check(
+    rig: Rig, keeper: Keeper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.get(CONFIG_URL)
+    await rig.get(BIG_URL)
+    await drain()
+    real, tried = rig.archive.store.check_blob, []
+
+    def check(oid: str) -> bool:
+        tried.append(oid)
+        if len(tried) == 1:
+            raise OSError("Input/output error")
+        return real(oid)
+
+    monkeypatch.setattr(rig.archive.store, "check_blob", check)
+    await keeper.check(everything=True)
+    assert len(tried) == 2
+    assert (await keeper.overview())["unreadable"] == 1
+    await keeper.check(everything=True)
+    assert (await keeper.overview())["unreadable"] == 0
 
 
 async def test_checked_files_are_not_due_again_soon(rig: Rig, keeper: Keeper) -> None:
@@ -447,6 +521,24 @@ async def test_download_copies_where_links_do_not_work(
     (path,) = await hf_download.download(REPO, "*.gguf", None, None, keeper)
     assert path.read_bytes() == BIG
     assert not path.samefile(rig.root / "blobs" / sha256(BIG))
+
+
+def test_exporting_one_file_from_several_threads(rig: Rig, tmp_path: Path) -> None:
+    store = rig.archive.store
+    entry = Entry("m.gguf", sha256(BIG), len(BIG))
+    store.blob_path(entry.oid).write_bytes(BIG)
+    path = tmp_path / "out" / "m.gguf"
+
+    def export(_: int) -> None:
+        for _i in range(100):
+            store.export(entry, path)
+            path.unlink(missing_ok=True)
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(export, range(3)))
+    store.export(entry, path)
+    assert path.read_bytes() == store.blob_path(entry.oid).read_bytes() == BIG
+    assert list(path.parent.iterdir()) == [path]
 
 
 async def test_download_failures_are_explained(

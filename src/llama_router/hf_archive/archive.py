@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 # archived to offer, answer before that; the check goes on in the background.
 PATIENCE_SECONDS = 6.0
 _MAX_REMEMBERED = 10_000
+# How long clients that got part of a corrupt download may take to come back.
+CORRUPT_SECONDS = 6 * 3600.0
 
 
 class Archive:
@@ -54,6 +56,10 @@ class Archive:
         self._resolved: dict[tuple[str, str, str | None], tuple[float, str]] = {}
         # (repo, token) -> (expires, the Hub's refusal, if any)
         self._access: dict[tuple[str, str | None], tuple[float, HubError | None]] = {}
+        # (repo, commit, path, token) -> expires, for files the Hub would send
+        self._readable: dict[tuple[str, str, str, str | None], float] = {}
+        self._corrupt: dict[str, float] = {}  # oid -> expires
+        self.deleting: set[str] = set()  # models no download may start for
         self._running: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
     async def start(self) -> None:
@@ -71,7 +77,7 @@ class Archive:
         self._resolved.clear()
 
     def downloading(self, repo: str) -> bool:
-        return any(d.repo == repo for d in self._downloads.values())
+        return any(p[0] == repo for d in self._downloads.values() for p in d.places)
 
     def token_for(self, client_token: str | None) -> str | None:
         """The client's own token, else the archive's."""
@@ -305,15 +311,41 @@ class Archive:
         return await asyncio.to_thread(find)
 
     async def check_access(self, snap: Snapshot, client_token: str | None) -> None:
-        """Raise the Hub's refusal for a file that is not archived."""
-        if snap.restricted:
-            refusal = await self._refusal(snap, self.token_for(client_token))
-            if refusal is not None:
-                raise refusal
+        """Raise the Hub's refusal for a file that is not archived. Always asked:
+        a model can be gated after its commit was recorded."""
+        refusal = await self._refusal(snap, self.token_for(client_token))
+        if refusal is not None:
+            raise refusal
+
+    async def check_file(
+        self,
+        snap: Snapshot,
+        entry: Entry,
+        client_token: str | None,
+        *,
+        patient: bool,
+    ) -> None:
+        """Raise what the Hub would answer a download of this file with.
+        Unless *patient*, TimeoutError when it takes long."""
+        token = self.token_for(client_token)
+        key = (snap.repo, snap.commit, entry.path, token)
+        if self._readable.get(key, 0) > self._clock():
+            return
+        async with asyncio.timeout(None if patient else PATIENCE_SECONDS):
+            await self.hub.check_readable(snap.repo, snap.commit, entry.path, token)
+        self._remember(self._readable, key, self._clock() + self._revalidate)
+
+    def was_corrupt(self, entry: Entry) -> bool:
+        """Whether a download of this file failed its hash lately. Clients that
+        read along have wrong bytes and ask for the rest; they are sent the
+        whole file instead, which makes them start over."""
+        return self._corrupt.get(entry.oid, 0) > self._clock()
 
     async def has_room(self, entry: Entry) -> bool:
         """Whether the file fits, next to the downloads already running."""
         free = await asyncio.to_thread(self.store.free_bytes)
+        # Counted after the wait: download() goes on to register its file
+        # without another one, so files asked for together see each other.
         pending = sum(d.remaining for d in self._downloads.values())
         return free - pending - entry.size >= self.min_free_bytes
 
@@ -322,6 +354,8 @@ class Archive:
     ) -> Download | None:
         """A running download of the file, or None if there is no room for it.
         Raises HubError if the Hub refuses."""
+        if snap.repo in self.deleting:
+            raise HubError(503, "This model is being deleted from the archive")
         token = self.token_for(client_token)
         while True:
             running = self._downloads.get(entry.oid)
@@ -334,6 +368,7 @@ class Archive:
                 if self._downloads.get(entry.oid) is running:
                     self._downloads.pop(entry.oid)
                 continue
+            running.places.append((snap.repo, snap.commit, entry))
             return running
         if not await self.has_room(entry):
             logger.warning(
@@ -343,6 +378,8 @@ class Archive:
                 entry.size,
             )
             return None
+        if snap.repo in self.deleting:
+            raise HubError(503, "This model is being deleted from the archive")
         if entry.oid in self._downloads:  # started while we looked at the disk
             return await self.download(snap, entry, client_token)
         started = Download(self.store, self.hub, snap.repo, snap.commit, entry, token)
@@ -352,6 +389,10 @@ class Archive:
             try:
                 await started.run()
             finally:
+                if started.corrupt:
+                    self._remember(
+                        self._corrupt, entry.oid, self._clock() + CORRUPT_SECONDS
+                    )
                 if self._downloads.get(entry.oid) is started:
                     self._downloads.pop(entry.oid)
 

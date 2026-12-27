@@ -11,6 +11,8 @@
 .ruff_cache/
 .coverage
 htmlcov/
+hf_archive/
+hf_models/
 dist/
 docs/
 tests/

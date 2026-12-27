@@ -59,6 +59,7 @@ class Keeper:
         self._jobs: dict[tuple[str, str], Job] = {}
         self._loop: asyncio.Task[None] | None = None
         self._checking = asyncio.Lock()
+        self._unreadable: set[str] = set()
         self._asking: str | None = None  # the model being asked about
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -102,7 +103,15 @@ class Keeper:
                     self._asking = None
             before = time.time() - (0 if everything else RECHECK_AFTER_SECONDS)
             for oid in await asyncio.to_thread(self.store.blobs_to_check, before):
-                if not await asyncio.to_thread(self.store.check_blob, oid):
+                try:
+                    whole = await asyncio.to_thread(self.store.check_blob, oid)
+                except OSError as exc:
+                    # Perhaps a failing disk: say so, and check the others.
+                    logger.error("Archived file %s cannot be read: %s", oid, exc)
+                    self._unreadable.add(oid)
+                    continue
+                self._unreadable.discard(oid)
+                if not whole:
                     logger.error(
                         "Archived file %s no longer matches its hash; moved to "
                         "the archive's damaged folder",
@@ -256,9 +265,14 @@ class Keeper:
             raise BusyError("files of this model are being downloaded")
         if self._asking == repo:
             raise BusyError("this model is being checked; try again in a moment")
-        freed = await asyncio.to_thread(self.store.remove, repo, commit)
-        self.archive.forget_answers()
-        return freed
+        if repo in self.archive.deleting:
+            raise BusyError("this model is being deleted")
+        self.archive.deleting.add(repo)
+        try:
+            return await asyncio.to_thread(self.store.remove, repo, commit)
+        finally:
+            self.archive.deleting.discard(repo)
+            self.archive.forget_answers()
 
     # --- the page -----------------------------------------------------------
 
@@ -275,6 +289,7 @@ class Keeper:
         return {
             **await asyncio.to_thread(look),
             "min_free_bytes": self.archive.min_free_bytes,
+            "unreadable": len(self._unreadable),
             "checking": self._checking.locked(),
             "jobs": [asdict(j) for j in self._jobs.values()],
         }

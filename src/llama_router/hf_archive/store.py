@@ -35,7 +35,8 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+import uuid
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -240,11 +241,12 @@ class ArchiveStore:
         if cached is not None:
             return cached
         folder = self._commit_dir(repo, commit)
-        info = self._read_json(folder / "info.json")
-        tree = self._read_json(folder / "tree.json")
-        if not isinstance(info, dict) or not isinstance(tree, list):
-            return None
-        return self._remember(Snapshot(repo, commit, info, entries_from_tree(tree)))
+        with self._links:  # not while it is being deleted
+            info = self._read_json(folder / "info.json")
+            tree = self._read_json(folder / "tree.json")
+            if not isinstance(info, dict) or not isinstance(tree, list):
+                return None
+            return self._remember(Snapshot(repo, commit, info, entries_from_tree(tree)))
 
     def raw_tree(self, repo: str, commit: str) -> list[dict[str, Any]]:
         """A recorded commit's file list as the Hub sent it."""
@@ -255,10 +257,11 @@ class ArchiveStore:
         self, repo: str, commit: str, info: dict[str, Any], tree: list[dict[str, Any]]
     ) -> Snapshot:
         folder = self._commit_dir(repo, commit)
-        self._write_json(folder / "tree.json", tree)
-        # Last: a commit counts as recorded once both files are there.
-        self._write_json(folder / "info.json", info)
-        return self._remember(Snapshot(repo, commit, info, entries_from_tree(tree)))
+        with self._links:
+            self._write_json(folder / "tree.json", tree)
+            # Last: a commit counts as recorded once both files are there.
+            self._write_json(folder / "info.json", info)
+            return self._remember(Snapshot(repo, commit, info, entries_from_tree(tree)))
 
     def _remember(self, snap: Snapshot) -> Snapshot:
         if len(self._snapshots) >= 256:
@@ -346,6 +349,11 @@ class ArchiveStore:
         folder = self._commit_dir(repo, commit) / "files"
         return folder.is_dir() and any(folder.iterdir())
 
+    def read_blob(self, entry: Entry) -> Iterator[bytes]:
+        with self.blob_path(entry.oid).open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                yield chunk
+
     def commit_part(self, oid: str) -> None:
         """Turn a verified download into a blob."""
         part = self.part_path(oid)
@@ -365,10 +373,11 @@ class ArchiveStore:
         which takes no more disk space, or else as a copy."""
         blob = self.blob_path(entry.oid)
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.samefile(blob):
-            return
-        tmp = path.with_name(f".{path.name}.{entry.oid[:12]}.tmp")
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            if path.samefile(blob):
+                return
+        # A name of its own: two pulls of one model can get here together.
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
             try:
                 tmp.hardlink_to(blob)
@@ -398,13 +407,8 @@ class ArchiveStore:
         return sorted(p.name for p in folder.iterdir() if is_commit(p.name))
 
     def archived_paths(self, snap: Snapshot) -> set[str]:
-        """The commit's files that are listed under it and still whole."""
-        return {
-            path
-            for path, entry in snap.files.items()
-            if self.file_path(snap.repo, snap.commit, path).is_symlink()
-            and self.has_blob(entry)
-        }
+        """The commit's files that are here, whichever version brought them."""
+        return {path for path, entry in snap.files.items() if self.has_blob(entry)}
 
     def status(self, repo: str) -> dict[str, Any]:
         data = self._read_json(self.repo_dir(repo) / "status.json")
@@ -427,8 +431,8 @@ class ArchiveStore:
     # --- deleting -----------------------------------------------------------
 
     def remove(self, repo: str, commit: str | None = None) -> int:
-        """Delete a model, or one of its versions, and the blobs nothing else
-        uses. Returns the bytes freed."""
+        """Delete a model, or one of its versions, and the blobs that no other
+        recorded version contains. Returns the bytes freed."""
         folder = self.repo_dir(repo)
         if commit is not None:
             folder = self._commit_dir(repo, commit)
@@ -444,7 +448,7 @@ class ArchiveStore:
             for key in [k for k in self._snapshots if k[0] == repo]:
                 self._snapshots.pop(key, None)
             freed = 0
-            for name in mine - self._linked_blobs(self.root / "models"):
+            for name in mine - self._needed_blobs():
                 blob = self.blob_path(name)
                 with contextlib.suppress(FileNotFoundError):
                     stat = blob.stat()
@@ -464,6 +468,18 @@ class ArchiveStore:
                 self._write_json(path, {**data, "history": history})
             else:
                 path.unlink(missing_ok=True)
+
+    def _needed_blobs(self) -> set[str]:
+        """Every blob some version contains. Links alone do not tell: a file is
+        linked under a version only once it is asked for there."""
+        needed = self._linked_blobs(self.root / "models")
+        for repo in self.repos():
+            for commit in self.commits(repo):
+                needed.update(
+                    e.oid
+                    for e in entries_from_tree(self.raw_tree(repo, commit)).values()
+                )
+        return needed
 
     @staticmethod
     def _linked_blobs(folder: Path) -> set[str]:

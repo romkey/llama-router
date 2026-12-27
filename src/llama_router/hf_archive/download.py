@@ -28,6 +28,8 @@ FLUSH_BYTES = 1024 * 1024
 FLUSH_SECONDS = 1.0
 READ_BYTES = 1024 * 1024
 ATTEMPTS = 5
+# Until a client has been answered, which it does not wait for long.
+FIRST_ATTEMPTS = 2
 RETRY_SECONDS = 1.0
 
 
@@ -51,6 +53,9 @@ class Download:
         self.written = 0
         self.error: BaseException | None = None
         self.verified = False
+        self.corrupt = False  # what arrived was not the file
+        # The versions this file was asked for in, to list it under each.
+        self.places: list[tuple[str, str, Entry]] = [(repo, commit, entry)]
         self._store = store
         self._hub = hub
         self._token = token
@@ -125,16 +130,23 @@ class Download:
     async def _run(self) -> None:
         entry = self.entry
         hasher = await self._reuse_part()
+        if self.written == entry.size and hasher.hexdigest() != entry.oid:
+            # Whole but wrong, and nobody has been sent any of it yet.
+            await asyncio.to_thread(self._store.discard_part, entry.oid)
+            self.written = 0
+            hasher = hasher_for(entry.oid, entry.size)
         failures = 0
-        while self.written < entry.size or not self._started:
+        have_part = self.written > 0  # an empty file still needs one
+        while self.written < entry.size or not have_part:
             before = self.written
             try:
                 hasher = await self._fetch(hasher)
+                have_part = True
             except (HubError, httpx.HTTPError, DownloadError) as exc:
                 if isinstance(exc, HubError) and exc.status < 500:
                     raise
                 failures = 1 if self.written > before else failures + 1
-                if failures >= ATTEMPTS:
+                if failures >= (ATTEMPTS if self._started else FIRST_ATTEMPTS):
                     raise DownloadError(f"gave up: {exc}") from exc
                 logger.info(
                     "Resuming %s %s at byte %d: %s",
@@ -145,10 +157,12 @@ class Download:
                 )
                 await asyncio.sleep(RETRY_SECONDS * 2 ** (failures - 1))
         if self.written != entry.size or hasher.hexdigest() != entry.oid:
+            self.corrupt = True
             await asyncio.to_thread(self._store.discard_part, entry.oid)
             raise DownloadError("the file does not match its hash; discarded")
         await asyncio.to_thread(self._store.commit_part, entry.oid)
-        await asyncio.to_thread(self._store.link, self.repo, self.commit, entry)
+        for place in self.places:  # may grow meanwhile
+            await asyncio.to_thread(self._store.link, *place)
         self.verified = True
         logger.info(
             "Archived %s %s (%d bytes, %s)",
@@ -182,11 +196,6 @@ class Download:
         """One request, appending what it sends. Returns the hash so far."""
         url = self._hub.file_url(self.repo, self.commit, self.entry.path)
         headers = {"Range": f"bytes={self.written}-"} if self.written else {}
-        if self.written == self.entry.size:  # complete, or empty: nothing to ask
-            headers = {}
-            if self.entry.size:
-                self._start()
-                return hasher
         async with self._hub.stream(url, self._token, headers=headers) as resp:
             if self.written and resp.status_code != 206:
                 # The range was ignored: begin again.
@@ -231,6 +240,7 @@ class Download:
             async for chunk in resp.aiter_bytes():
                 buffer += chunk
                 if self.written + len(buffer) > self.entry.size:
+                    self.corrupt = True
                     await asyncio.to_thread(self._store.discard_part, self.entry.oid)
                     raise HubError(422, "Hugging Face sent more than the file's size")
                 if (
