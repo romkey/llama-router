@@ -315,6 +315,7 @@ class DashboardAuthMiddleware(BaseHTTPMiddleware):
             "/profile",
             "/account/security",
             "/account/password",
+            "/account/digest",
         ) or path.startswith("/account/security/"):
             return await call_next(request)
 

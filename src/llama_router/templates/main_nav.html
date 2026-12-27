@@ -43,7 +43,8 @@
 {% endcall %}
 {% endif %}
 {# Tools #}
-{% call menu('Tools', 'tools', request.url.path in ('/decisions', '/chat')) %}
+{% call menu('Tools', 'tools', request.url.path in ('/decisions', '/chat', '/changes')) %}
 {% if dash_user %}{{ page_link('/decisions', 'Decisions', 'signpost-split', menu=true) }}{% endif %}
 {{ page_link('/chat', 'Chat', 'chat-dots', menu=true) }}
+{{ page_link('/changes', 'Changes', 'clock-history', menu=true) }}
 {% endcall %}

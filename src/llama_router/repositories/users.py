@@ -287,7 +287,8 @@ _DASHBOARD_USER_COLUMNS = (
     "oidc_issuer, oidc_subject, email, display_name, last_login_at, "
     "mfa_enabled, "
     "session_version, approved, "
-    "daily_token_limit, requests_per_minute, daily_spend_cap_usd"
+    "daily_token_limit, requests_per_minute, daily_spend_cap_usd, "
+    "digest_frequency, digest_email"
 )
 
 
@@ -314,6 +315,8 @@ def _row_to_dashboard_user(row: Mapping[str, Any]) -> dict[str, Any]:
             if row.get("daily_spend_cap_usd") is None
             else float(row["daily_spend_cap_usd"])
         ),
+        "digest_frequency": row["digest_frequency"],
+        "digest_email": row["digest_email"],
     }
 
 

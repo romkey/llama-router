@@ -7,6 +7,15 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Changes page and email digests**: the router records providers and models
+  that are added, removed or renamed, and the new Changes page (Tools menu,
+  `GET /api/changes`) shows them by day or by week, back through earlier
+  updates. Each user can have them emailed daily, weekly or never (the
+  default) from their Account page. Email needs an SMTP server
+  (`LLAMA_ROUTER_SMTP_HOST` and related settings).
+
 ## [0.35.1] - 2026-12-20
 
 ### Fixed
