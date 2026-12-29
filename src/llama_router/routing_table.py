@@ -204,6 +204,9 @@ class RoutingInputs:
     # (user id, group id) of each opt-in to another user's shared group,
     # oldest first.
     user_group_subscriptions: list[tuple[int, int]] = field(default_factory=list)
+    # Models kept while a worker's own provider is down (ProviderModel.offline).
+    # Not in *models*, so nothing routes to or lists them.
+    offline_models: dict[int, list[ProviderModel]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,8 +251,9 @@ def alias_groups(aliases: dict[str, str]) -> dict[str, frozenset[str]]:
 async def load_inputs(db: Database) -> RoutingInputs:
     providers = await db.list_providers()
     models: dict[int, list[ProviderModel]] = {}
+    offline: dict[int, list[ProviderModel]] = {}
     for m in await db.get_all_provider_models():
-        models.setdefault(m.provider_id, []).append(m)
+        (offline if m.offline else models).setdefault(m.provider_id, []).append(m)
     addresses: dict[int, list[ProviderAddress]] = {}
     for a in await db.get_all_addresses():
         addresses.setdefault(a.provider_id, []).append(a)
@@ -271,6 +275,7 @@ async def load_inputs(db: Database) -> RoutingInputs:
         groups,
         user_groups,
         subscriptions,
+        offline,
     )
 
 

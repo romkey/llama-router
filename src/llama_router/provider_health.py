@@ -87,6 +87,7 @@ class HealthChecks:
         _status_detail: dict[int, str]
         _logged_detail: dict[int, str]
         _child_reasons: dict[int, str]
+        _relist_due: set[int]
         _probing: dict[int, asyncio.Task[None]]
         _last_log_purge: float | None
 
@@ -221,9 +222,10 @@ class HealthChecks:
             started = time.monotonic()
             # A check that will rediscover models gets the longer cap, so one
             # slow model listing cannot keep a connected worker offline.
-            rediscovering = rediscover or prev_status in (
-                ProviderStatus.OFFLINE,
-                ProviderStatus.UNKNOWN,
+            rediscovering = (
+                rediscover
+                or pid in self._relist_due
+                or prev_status in (ProviderStatus.OFFLINE, ProviderStatus.UNKNOWN)
             )
             cap = (
                 _WORKER_MANUAL_TIMEOUT
@@ -297,7 +299,10 @@ class HealthChecks:
         detail: str | None = None
         if not live:
             status = ProviderStatus.OFFLINE
-            if provider.is_worker and not self.worker_hub.is_connected(pid):
+            down = self.worker_hub.down_reason(pid) if provider.is_worker else None
+            if down is not None:
+                detail = self._child_reasons[pid] = down
+            elif provider.is_worker and not self.worker_hub.is_connected(pid):
                 detail = self._child_reasons.get(pid, "worker is not connected")
             else:
                 urls = ", ".join(a.url for a in addresses) or "no addresses"
@@ -305,9 +310,10 @@ class HealthChecks:
             self._clear_loaded(pid)
         else:
             await self._maybe_rebuild_clients(provider, addresses)
-            needs_discovery = rediscover or prev_status in (
-                ProviderStatus.OFFLINE,
-                ProviderStatus.UNKNOWN,
+            needs_discovery = (
+                rediscover
+                or pid in self._relist_due
+                or prev_status in (ProviderStatus.OFFLINE, ProviderStatus.UNKNOWN)
             )
             try:
                 if needs_discovery:

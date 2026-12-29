@@ -146,6 +146,33 @@ How it works:
 - Switching back to one provider reconnects the link. The hub takes the
   individual providers offline and the worker's row gets its models back.
 
+## Providers that go offline on a worker
+
+A worker stays online on the hub while its socket is up, even with some or
+all of its providers down. What is down there is shown as offline on the hub
+and nothing is routed to it, but it is not removed: its models stay, so the
+Changes page and digests do not mention them.
+
+- **Shared one by one:** the `catalog` entry says `online: false` with a
+  `reason`, and the hub marks that provider offline with *offline on the
+  worker: ...*.
+- **Shared as one provider:** the hub marks the models only offline providers
+  have as offline, and routes around them.
+- **Model lists:** `/api/tags` and `/v1/models` of the worker's router answer
+  a hub with an extra `offline_models` list beside the usual one. A model in
+  neither list is gone, and the hub removes it.
+- **Changes:** the worker looks every 15 seconds and tells the hub when a
+  status or model list changed (`models`, a digest, in each `catalog` entry,
+  or in a `models` frame when shared as one provider). The hub then lists the
+  models again.
+- **Refresh** on the hub sends the worker a `refresh` frame. The worker checks
+  the provider, or all it shares, sends what changed and answers `refreshed`;
+  the hub waits up to 30 seconds, then lists the models. A worker does not ask
+  its own remotes to do the same.
+
+A worker or hub older than this ignores the new fields and frames: the hub
+then sees a provider that is down as one without models.
+
 ## Router IDs and loops
 
 Every router makes a random ID (a UUID) on first start and keeps it in its
@@ -200,8 +227,11 @@ id, then payload. Request ids let many exchanges share the socket.
 
 | Direction | Frame | Fields |
 |-----------|-------|--------|
-| worker → hub | `hello` | `version`, `protocols` (`ollama`, `llamacpp`), `max_concurrency`, `software_version`, `router_id`, `expose` (`combined`, `individual`) |
-| worker → hub | `catalog` | `providers`: `[{id, name, locality}]`, sent only with `expose: individual` |
+| worker → hub | `hello` | `version`, `protocols` (`ollama`, `llamacpp`), `max_concurrency`, `software_version`, `router_id`, `expose` (`combined`, `individual`), `features` (`refresh`) |
+| worker → hub | `catalog` | `providers`: `[{id, name, locality, online, reason, models}]`, sent only with `expose: individual`; `online` and `reason` only for one that is offline |
+| worker → hub | `models` | `digest` of the models listed to the hub, sent only with `expose: combined` |
+| hub → worker | `refresh` | `id`, and `provider` for only one; sent only to a worker with that feature |
+| worker → hub | `refreshed` | `id` |
 | hub → worker | `welcome` | `version`, `worker_name`, `provider_id`, `router_id` |
 | hub → worker | `request` | `id`, `target`, `method`, `path` (with query), `headers`, and `provider` for a job for one provider shared individually |
 | hub → worker | binary 1 / 2 | request body chunk / request body end |

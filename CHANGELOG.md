@@ -7,6 +7,18 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Provider status between workers and hubs**: a provider that goes offline
+  on a worker is now shown offline on the hub, with the reason, within about
+  15 seconds of the worker noticing. Its models are kept, marked offline and
+  not routed to, instead of being reported as removed on the Changes page and
+  in digests. Models added to or removed from a worker reach the hub the same
+  way. Both the hub and the worker need this version.
+- **Refreshing a worker on the hub** makes the worker check its own providers
+  first, and refreshes every provider of a worker that shares them one by
+  one. The worker's page on the hub lists those providers with their status.
+
 ## [0.36.0] - 2026-12-27
 
 ### Added

@@ -223,7 +223,7 @@ async def api_fill_missing_benchmarks():
         runs: list[tuple[str, str]] = [
             (m.name, api)
             for m in info.models
-            if (provider.id, m.name, api) not in existing
+            if not m.offline and (provider.id, m.name, api) not in existing
         ]
         if runs:
             provider_runs[provider.id] = runs

@@ -126,7 +126,8 @@ async def chat_targets(request: Request) -> JSONResponse:
         return JSONResponse({"providers": [], "any": {k: [] for k in NAME_KINDS}})
     served: dict[int, set[str]] = {}
     for m in await db.get_all_provider_models():
-        served.setdefault(m.provider_id, set()).add(m.name)
+        if not m.offline:
+            served.setdefault(m.provider_id, set()).add(m.name)
     aliases = alias_groups(await db.get_model_aliases())
     person = _person_id(request)
     table = await _table(person)
@@ -259,7 +260,7 @@ async def _target(
     # A group hides a model of the same name, as it does when routing.
     if table is None or (key == model and not table.is_group(model)):
         for m in await db.get_provider_models(pid):
-            if m.name == model:
+            if m.name == model and not m.offline:
                 return Target(provider, m.backend_name, model, True)
     # A model group or an alias with a member on this provider.
     if table is not None and any(

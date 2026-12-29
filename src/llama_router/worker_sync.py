@@ -50,6 +50,8 @@ class WorkerSync:
         _status_detail: dict[int, str]
         _logged_detail: dict[int, str]
         _child_reasons: dict[int, str]
+        _entry_states: dict[int, tuple[bool, str | None, str | None]]
+        _relist_due: set[int]
         _worker_versions: dict[int, str | None]
         _catalog_locks: dict[int, asyncio.Lock]
         _unshared_since: dict[int, float]
@@ -61,6 +63,12 @@ class WorkerSync:
         def _clear_loaded(self, provider_id: int) -> None: ...
         async def _rebuild_clients(self, provider: Provider) -> None: ...
         async def _discover_provider(self, provider: Provider) -> None: ...
+        async def _check_many(
+            self, providers: list[Provider], *, rediscover: bool, source: str
+        ) -> None: ...
+        async def check_provider(
+            self, provider: Provider, *, rediscover: bool = False, source: str = ...
+        ) -> ProviderStatus: ...
         async def remove_provider(self, provider_id: int) -> None: ...
         async def _log_event(
             self,
@@ -75,9 +83,13 @@ class WorkerSync:
     # --- Workers ---
 
     async def _probe_worker(self, provider: Provider) -> bool:
-        """A worker is live when its socket is up and its upstream answers."""
+        """A worker is live when its socket is up and its upstream answers,
+        and one of its providers also when it is up on the worker: the worker's
+        router answers for a provider that is down too."""
         provider_id = provider.require_id()
         if not self.worker_hub.is_connected(provider_id):
+            return False
+        if self.worker_hub.down_reason(provider_id) is not None:
             return False
         if provider_id not in self.clients.ollama and (
             provider_id not in self.clients.llamacpp
@@ -169,10 +181,12 @@ class WorkerSync:
     ) -> None:
         """Discover *provider* (the worker, or one it shares) through *conn*.
 
-        The caller holds the provider's worker lock.
+        One that is down on the worker is discovered too, for the models it
+        has when up, and left offline. The caller holds the provider's worker
+        lock.
         """
         provider_id = provider.require_id()
-        self._child_reasons.pop(provider_id, None)
+        before = self._child_reasons.pop(provider_id, None)
         protocol = worker_protocol(conn.protocols)
         if protocol is not provider.protocol:
             await self._db.update_provider(
@@ -198,6 +212,10 @@ class WorkerSync:
                     provider.name,
                     detail,
                 )
+        down = self.worker_hub.down_reason(provider_id)
+        if down is not None and self._is_current_worker(conn):
+            await self._mark_down_on_worker(provider_id, down)
+            return
         # Liveness means the same as in check_provider: the socket is up and
         # the worker's upstream answers, whether or not discovery worked.
         reachable = ok or await self._probe_worker(provider)
@@ -213,6 +231,11 @@ class WorkerSync:
         await self._db.update_provider_status(
             provider_id, ProviderStatus.IDLE if ok else ProviderStatus.OFFLINE
         )
+        if ok and before is not None:
+            logger.info("Provider %s is online again", provider.name)
+            await self._log_event(
+                provider, "health", ok=True, detail="online again on the worker"
+            )
         if self.shares_individually(provider):
             # Nothing to probe: jobs go to the providers it shares.
             return
@@ -225,8 +248,66 @@ class WorkerSync:
             # What the worker relays depends on its version and upstream.
             self.schedule_probe(provider_id, "worker connected")
 
+    async def _mark_down_on_worker(self, provider_id: int, reason: str) -> None:
+        """Take a provider offline that is down on its connected worker. It
+        keeps its models. The caller holds its worker lock."""
+        fresh = await self._db.get_provider(provider_id)
+        if fresh is None:
+            return
+        await self._mark_worker_offline(provider_id)
+        self._status_detail[provider_id] = reason
+        self._logged_detail[provider_id] = reason
+        self._child_reasons[provider_id] = reason
+        if fresh.status not in (ProviderStatus.OFFLINE, ProviderStatus.UNKNOWN):
+            logger.warning("Provider %s is offline: %s", fresh.name, reason)
+            await self._log_event(fresh, "health", ok=False, detail=reason)
+
+    async def _relist(self, conn: WorkerConnection, provider: Provider) -> None:
+        """The worker says the models of *provider* (itself, or one it shares)
+        changed: list them again. Failing that, the next health check does."""
+        provider_id = provider.require_id()
+        self._relist_due.add(provider_id)
+        async with self._worker_lock(provider_id):
+            if self.worker_hub.get(provider_id) is not conn or conn.closed:
+                return
+            fresh = await self._db.get_provider(provider_id)
+            if fresh is None or fresh.status in (
+                ProviderStatus.OFFLINE,
+                ProviderStatus.UNKNOWN,
+            ):
+                return  # coming online lists them anyway
+            try:
+                await self._discover_provider(fresh)
+            except Exception as exc:
+                logger.warning(
+                    "Could not list the models of %s again: %s",
+                    fresh.name,
+                    _failure_reason(exc),
+                )
+
+    async def _refresh_worker(self, provider: Provider) -> ProviderStatus:
+        """Refresh by hand a worker or one of the providers it shares: the
+        worker checks its own first, so what comes back is how they are now."""
+        provider_id = provider.require_id()
+        conn = self.worker_hub.get(provider_id)
+        if conn is not None and not conn.closed:
+            await conn.refresh(self.worker_hub.remote_id(provider_id))
+            if conn.catalog is not None:
+                await self._on_worker_catalog(conn)
+        status = await self.check_provider(provider, rediscover=True, source="refresh")
+        if self.shares_individually(provider):
+            # The worker's own row has no models: refresh what it shares.
+            children = [
+                c
+                for c in await self._db.list_worker_children(provider_id)
+                if self.worker_hub.is_connected(c.require_id())
+            ]
+            await self._check_many(children, rediscover=True, source="refresh")
+        return status
+
     async def _on_worker_catalog(self, conn: WorkerConnection) -> None:
-        """Match the providers on the hub to the ones the worker shares.
+        """Match the providers on the hub to the ones the worker shares, or
+        list its models again when it shares them as one provider.
 
         Syncs for one worker run one at a time, each from the latest catalog,
         so a slow older sync can never undo what a newer one did.
@@ -234,7 +315,12 @@ class WorkerSync:
         parent_id = conn.provider_id
         lock = self._catalog_locks.setdefault(parent_id, asyncio.Lock())
         async with lock:
-            await self._sync_catalog(conn)
+            if conn.expose == EXPOSE_INDIVIDUAL:
+                await self._sync_catalog(conn)
+                return
+            worker = await self._db.get_provider(parent_id)
+            if worker is not None and worker.is_worker:
+                await self._relist(conn, worker)
 
     async def _sync_catalog(self, conn: WorkerConnection) -> None:
         parent_id = conn.provider_id
@@ -261,6 +347,7 @@ class WorkerSync:
                 if await self._name_free(aside, old.id):
                     await self._rename(old, aside)
             wanted: list[Provider] = []
+            changed: list[Provider] = []
             # Children that could not take their name yet (another provider
             # had it, maybe a sibling renamed later in this same catalog).
             retry: list[tuple[Provider, str]] = []
@@ -285,8 +372,21 @@ class WorkerSync:
                 if child.name != name:
                     retry.append((child, name))
                 self._alias_child(child)
-                if child.status in (ProviderStatus.OFFLINE, ProviderStatus.UNKNOWN):
+                state = (
+                    entry.get("online") is not False,
+                    entry.get("reason"),
+                    entry.get("models"),
+                )
+                before = self._entry_states.get(child.require_id())
+                self._entry_states[child.require_id()] = state
+                offline = child.status in (
+                    ProviderStatus.OFFLINE,
+                    ProviderStatus.UNKNOWN,
+                )
+                if (offline and state[0]) or (not state[0] and state != before):
                     wanted.append(child)
+                elif state != before and not offline:
+                    changed.append(child)
             for child, name in retry:
                 if await self._name_free(name, child.id):
                     await self._rename(child, name)
@@ -300,6 +400,7 @@ class WorkerSync:
             await self.remove_provider(child.require_id())
         for child in gone:
             self.worker_hub.remove_child(child.require_id())
+            self._entry_states.pop(child.require_id(), None)
             await self._take_child_offline(child, "no longer shared by the worker")
         grace = settings.worker_unshared_purge_hours * 3600.0
         if gone and grace > 0:
@@ -310,6 +411,8 @@ class WorkerSync:
             async with self._worker_lock(child.require_id()):
                 if self.worker_hub.get(child.require_id()) is conn:
                     await self._bring_worker_online(conn, child)
+        for child in changed:
+            await self._relist(conn, child)
 
     def _purge_unshared(
         self, unshared: list[Provider], shared: int
@@ -476,6 +579,7 @@ class WorkerSync:
                     )
         for child in await self._db.list_worker_children(provider_id):
             child_id = child.require_id()
+            self._entry_states.pop(child_id, None)
             async with self._worker_lock(child_id):
                 if not self.worker_hub.is_connected(child_id):
                     await self._mark_worker_offline(child_id)

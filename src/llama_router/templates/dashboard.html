@@ -159,7 +159,7 @@
                                 {% set m_too_large = info.provider.gpu_ram_bytes and m.size and m.size > info.provider.gpu_ram_bytes %}
                                 {% set m_hot = m.name in hot_names %}
                                 <span class="badge {{ 'bg-warning text-dark' if m_too_large else ('bg-danger bg-opacity-75' if m_hot else 'bg-body-secondary text-body') }} me-1 mb-1" {% if m_too_large %}title="Exceeds GPU RAM ({{ info.provider.gpu_ram }})"{% elif m_hot %}title="Hot — loaded in VRAM"{% endif %}>
-                                    {% if m_hot %}<i class="bi bi-fire me-1"></i>{% endif %}{{ m.name }}{% if m_too_large %} <i class="bi bi-exclamation-triangle-fill"></i>{% endif %}
+                                    {% if m_hot %}<i class="bi bi-fire me-1"></i>{% endif %}{{ m.name }}{% if m.offline %} (offline){% endif %}{% if m_too_large %} <i class="bi bi-exclamation-triangle-fill"></i>{% endif %}
                                 </span>
                                 {% endfor %}
                                 {% if info.models | length > 5 %}

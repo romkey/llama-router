@@ -27,6 +27,8 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 from websockets.http11 import Response
 
 from .. import __version__, router_identity
+from ..model_listing import hub_listing_digest
+from ..models import ProviderStatus
 from ..provider_secrets import ApiKeyUnavailableError, decrypt_setting, encrypt_setting
 from . import protocol as p
 from .relay import RELAY_HEADER, relay_token
@@ -86,7 +88,14 @@ _STABLE_SESSION = 30.0
 # How often a worker that shares providers individually checks for changes.
 _CATALOG_INTERVAL = 15.0
 
+# Hub refreshes answered at once; one past this is answered without a check.
+_MAX_REFRESHES = 32
+
 CatalogSource = Callable[[], Awaitable[list[dict[str, Any]]]]
+# A digest of the models listed to the hub; None: not known yet.
+DigestSource = Callable[[], Awaitable[str | None]]
+# Checks one provider again (its id here), or all the hub may use.
+Refresher = Callable[[int | None], Awaitable[None]]
 
 
 def path_allowed(method: str, raw_path: str, allow_admin: bool) -> bool:
@@ -192,6 +201,8 @@ class WorkerClient:
         allow_admin: bool = False,
         upstream_api_key: str = "",
         catalog: CatalogSource | None = None,
+        digest: DigestSource | None = None,
+        refresh: Refresher | None = None,
         max_body_bytes_in_flight: int = 256 * 1024 * 1024,
         relay_targets: frozenset[str] = frozenset(),
     ) -> None:
@@ -210,6 +221,14 @@ class WorkerClient:
         # Set when this worker shares its providers individually.
         self._catalog = catalog
         self._sent_catalog: list[dict[str, Any]] | None = None
+        # Tells the hub of model changes when they are shared as one provider.
+        self._digest = digest
+        self._sent_digest: str | None = None
+        self._state_lock = asyncio.Lock()
+        self._refresh = refresh
+        # Checks running for the hub, by provider, and the replies to come.
+        self._refreshing: dict[int | None, asyncio.Task[None]] = {}
+        self._refresh_replies: set[asyncio.Task[None]] = set()
         self._http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
         self._task: asyncio.Task[None] | None = None
         self._jobs: dict[int, _Job] = {}
@@ -378,6 +397,7 @@ class WorkerClient:
                     "software_version": __version__,
                     "router_id": router_identity.router_id(),
                     "expose": self.expose,
+                    "features": [p.FEATURE_REFRESH] if self._refresh else [],
                 }
             )
         )
@@ -411,11 +431,10 @@ class WorkerClient:
         )
 
         self._sent_catalog = None
+        self._sent_digest = None
         catalog_task = (
-            asyncio.create_task(
-                self._catalog_loop(self._catalog), name="worker-catalog"
-            )
-            if self._catalog is not None
+            asyncio.create_task(self._state_loop(), name="worker-catalog")
+            if self._catalog is not None or self._digest is not None
             else None
         )
         try:
@@ -430,19 +449,49 @@ class WorkerClient:
                 with contextlib.suppress(asyncio.CancelledError):
                     await catalog_task
 
-    async def _catalog_loop(self, catalog: CatalogSource) -> None:
-        """Send the providers this worker shares, and again whenever they change."""
-        while True:
-            try:
-                entries = await catalog()
+    async def _send_state(self) -> None:
+        """Tell the hub what changed: the providers shared one by one and how
+        they are, or that the models of all of them as one are not the same."""
+        async with self._state_lock:
+            if self._catalog is not None:
+                entries = await self._catalog()
                 if entries != self._sent_catalog:
                     await self._send_text({"type": "catalog", "providers": entries})
                     self._sent_catalog = entries
+            elif self._digest is not None:
+                digest = await self._digest()
+                if digest is not None and digest != self._sent_digest:
+                    await self._send_text({"type": "models", "digest": digest})
+                    self._sent_digest = digest
+
+    async def _state_loop(self) -> None:
+        while True:
+            try:
+                await self._send_state()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Could not send the provider list to the hub: %s", exc)
             await asyncio.sleep(_CATALOG_INTERVAL)
+
+    async def _answer_refresh(self, req_id: int, provider: int | None) -> None:
+        """Check the providers again, send the hub what changed, then say so."""
+        refresh = self._refresh
+        try:
+            if refresh is not None and len(self._refresh_replies) <= _MAX_REFRESHES:
+                running = self._refreshing.get(provider)
+                if running is None:
+                    running = asyncio.ensure_future(refresh(provider))
+                    self._refreshing[provider] = running
+                    running.add_done_callback(
+                        lambda _: self._refreshing.pop(provider, None)
+                    )
+                await asyncio.shield(running)
+                await self._send_state()
+        except Exception as exc:
+            logger.warning("Refresh asked for by the hub failed: %s", exc)
+        with contextlib.suppress(ConnectionError, ConnectionClosed):
+            await self._send_text({"type": "refreshed", "id": req_id})
 
     # --- inbound frames ---
 
@@ -465,6 +514,16 @@ class WorkerClient:
             target = self._jobs.get(cancel_id) if isinstance(cancel_id, int) else None
             if target is not None and target.task is not None:
                 target.task.cancel()
+        elif kind == "refresh":
+            req_id, provider = msg.get("id"), msg.get("provider")
+            if isinstance(req_id, int):
+                reply = asyncio.create_task(
+                    self._answer_refresh(
+                        req_id, provider if isinstance(provider, int) else None
+                    )
+                )
+                self._refresh_replies.add(reply)
+                reply.add_done_callback(self._refresh_replies.discard)
         else:
             logger.debug("Worker ignoring hub frame %r", kind)
 
@@ -508,6 +567,8 @@ class WorkerClient:
                 job.task.cancel()
             self._drop_body(job)
         self._jobs.clear()
+        for task in (*self._refresh_replies, *self._refreshing.values()):
+            task.cancel()
 
     # --- outbound frames ---
 
@@ -749,11 +810,37 @@ class WorkerLinkManager:
                 for prov in providers
                 if prov.hub_shared and prov.private_to_user_id is None
             ]
-        return [
-            {"id": prov.id, "name": prov.name, "locality": prov.locality}
-            for prov in providers
-            if prov.id is not None
-        ]
+        out: list[dict[str, Any]] = []
+        for prov in providers:
+            if prov.id is None:
+                continue
+            entry = {"id": prov.id, "name": prov.name, "locality": prov.locality}
+            if prov.status == ProviderStatus.OFFLINE:
+                entry["online"] = False
+                if self._pm is not None:
+                    entry["reason"] = self._pm.offline_reason(prov)
+            digest = await self._listing_digest(prov.id)
+            if digest is not None:
+                entry["models"] = digest
+            out.append(entry)
+        return out
+
+    async def _listing_digest(self, provider_id: int | None = None) -> str | None:
+        """What the hub is listed, as a digest; None before routing starts."""
+        router = self._pm.router if self._pm is not None else None
+        if router is None:
+            return None
+        return await hub_listing_digest(self._db, router, provider_id)
+
+    async def _refresh_shared(self, provider_id: int | None) -> None:
+        """The hub asked: check the providers it may use again, one or all."""
+        shared = self._pm.hub_offers(await self._db.list_providers())
+        await self._pm.recheck(
+            [prov for prov in shared if provider_id in (None, prov.id)]
+        )
+        if self._pm.router is not None:
+            # The hub reads the model lists next; they come from this table.
+            await self._pm.router.rebuild()
 
     async def reload(self) -> None:
         from ..config import settings
@@ -785,6 +872,9 @@ class WorkerLinkManager:
                 ollama = ""
             if lcpp.lower() == "none":
                 lcpp = ""
+            individual = await self.resolved_expose() == p.EXPOSE_INDIVIDUAL
+            # Another upstream's models are not this router's to report on.
+            own = bool(relay_targets) and self._pm is not None
             self._client = WorkerClient(
                 hub_url=normalize_hub_url(url),
                 token=token,
@@ -795,11 +885,9 @@ class WorkerLinkManager:
                 upstream_api_key=settings.worker_upstream_api_key,
                 max_body_bytes_in_flight=settings.worker_max_body_bytes_in_flight,
                 relay_targets=relay_targets,
-                catalog=(
-                    self.hub_catalog
-                    if await self.resolved_expose() == p.EXPOSE_INDIVIDUAL
-                    else None
-                ),
+                catalog=self.hub_catalog if individual else None,
+                digest=self._listing_digest if own and not individual else None,
+                refresh=self._refresh_shared if own else None,
             )
             self._client.start()
 
