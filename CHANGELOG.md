@@ -7,6 +7,8 @@ described in their git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## [0.36.1] - 2027-01-01
+
 ### Fixed
 
 - **Provider status between workers and hubs**: a provider that goes offline
