@@ -125,6 +125,30 @@
     </div>
 </div>
 
+{% if shared_infos %}
+<!-- Providers this worker shares one by one -->
+<div class="card mb-4" id="shared-providers-card">
+    <div class="card-header"><h2 class="h5 mb-0">Providers it shares ({{ shared_infos | length }})</h2></div>
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead><tr><th>Name</th><th>Status</th><th>Models</th></tr></thead>
+            <tbody>
+                {% for s in shared_infos %}
+                <tr>
+                    <td><a href="/providers/{{ s.provider.id }}">{{ s.provider.name }}</a></td>
+                    <td>
+                        {{ status_badge(s.provider.status.value, s.status_detail) }}
+                        {% if s.status_detail %}<span class="small text-danger ms-1">{{ s.status_detail }}</span>{% endif %}
+                    </td>
+                    <td>{{ s.models | length }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
 <!-- Capabilities (last endpoint probe) -->
 {% set caps = info.provider.capabilities %}
 <div class="card mb-4" id="capabilities-card">
@@ -210,6 +234,9 @@
                                     {% if m.details and m.details.get('_in_llamacpp') %}
                                     <span class="badge bg-info text-dark ms-1" title="Available via llama.cpp">llama.cpp</span>
                                     {% endif %}
+                                    {% if m.offline %}
+                                    <span class="badge bg-secondary ms-1" title="Its provider is offline on the worker; requests are not sent to it"><i class="bi bi-x-circle me-1" aria-hidden="true"></i>offline</span>
+                                    {% endif %}
                                     {% if too_large %}
                                     <i class="bi bi-exclamation-triangle-fill text-warning ms-1" title="Model size ({{ '%.1f GB' | format(m.size / 1073741824) }}) exceeds GPU RAM ({{ info.provider.gpu_ram }})"></i>
                                     {% endif %}
@@ -235,7 +262,7 @@
                     </table>
                 </div>
                 {% else %}
-                <p class="text-muted p-3 mb-0">No models found on this provider.</p>
+                <p class="text-muted p-3 mb-0">{% if shared_infos %}The models are on the providers this worker shares, listed above.{% else %}No models found on this provider.{% endif %}</p>
                 {% endif %}
             </div>
         </div>

@@ -83,6 +83,8 @@ async def dashboard(request: Request):
     all_provider_counts: dict[str, int] = {}
     for info in infos:
         for m in info.models:
+            if m.offline:
+                continue
             all_provider_counts[m.name] = all_provider_counts.get(m.name, 0) + 1
 
     model_request_counts = await db.get_model_request_counts()

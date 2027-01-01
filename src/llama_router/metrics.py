@@ -195,6 +195,7 @@ def collect(
         for info in infos
         if info.provider.status is not ProviderStatus.OFFLINE
         for m in info.models
+        if not m.offline
     }
     models.add(len(names))
 
@@ -286,7 +287,7 @@ def collect(
         labels = _provider_labels(info)
         up.add(p.status is not ProviderStatus.OFFLINE, **labels)
         active.add(info.active_requests, **labels)
-        model_count.add(len(info.models), **labels)
+        model_count.add(sum(not m.offline for m in info.models), **labels)
         h = stats.provider_health(p.id)
         health.add(h.score, **labels)
         failure.add(h.request_failure_rate, **labels)

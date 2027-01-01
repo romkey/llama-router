@@ -247,6 +247,10 @@ class Provider(BaseModel):
         return self.id
 
 
+# ProviderModel.details key: see ProviderModel.offline.
+MODEL_OFFLINE = "_offline"
+
+
 class ProviderModel(BaseModel):
     id: int | None = None
     provider_id: int
@@ -261,6 +265,12 @@ class ProviderModel(BaseModel):
     def backend_name(self) -> str:
         """The name the backend actually knows this model by."""
         return self.raw_name or self.name
+
+    @property
+    def offline(self) -> bool:
+        """A worker has this model, but on providers of its own that are
+        offline: it is kept and shown, and nothing is routed to it."""
+        return bool(self.details and self.details.get(MODEL_OFFLINE))
 
 
 class ModelGroupMember(BaseModel):

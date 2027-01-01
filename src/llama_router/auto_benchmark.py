@@ -233,6 +233,8 @@ class AutoBenchmarker:
             latest.setdefault(key, b.created_at)  # rows are newest first
         models_by_provider: dict[int, list[ProviderModel]] = {}
         for m in await self._db.get_all_provider_models():
+            if m.offline:
+                continue
             models_by_provider.setdefault(m.provider_id, []).append(m)
 
         missing: list[Job] = []

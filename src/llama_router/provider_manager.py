@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -140,6 +140,11 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         # Why a provider a worker shared individually is offline while its
         # worker is still connected, so health checks keep saying so.
         self._child_reasons: dict[int, str] = {}
+        # What the worker last said of each provider it shares, as applied
+        # here (online, reason, digest of its models), and the providers
+        # whose models changed there and are still to be listed again.
+        self._entry_states: dict[int, tuple[bool, str | None, str | None]] = {}
+        self._relist_due: set[int] = set()
         # One catalog sync at a time per worker, so an older one cannot undo
         # a newer one.
         self._catalog_locks: dict[int, asyncio.Lock] = {}
@@ -472,6 +477,8 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         self._status_detail.pop(provider_id, None)
         self._logged_detail.pop(provider_id, None)
         self._child_reasons.pop(provider_id, None)
+        self._entry_states.pop(provider_id, None)
+        self._relist_due.discard(provider_id)
         self._catalog_locks.pop(provider_id, None)
         self._unshared_since.pop(provider_id, None)
         timer = self._purge_timers.pop(provider_id, None)
@@ -549,7 +556,7 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
             queued_requests=self._queued(provider_id),
             hot_models=self._hot_models.get(provider_id, []),
             worker=self.worker_summary(provider),
-            status_detail=self._reported_detail(provider),
+            status_detail=self._reported_detail(provider, models),
         )
 
     def hub_loopback_ids(self) -> set[int]:
@@ -640,7 +647,7 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
                     queued_requests=self._queued(p_id),
                     hot_models=self._hot_models.get(p_id, []),
                     worker=self.worker_summary(p),
-                    status_detail=self._reported_detail(p),
+                    status_detail=self._reported_detail(p, models.get(p_id, [])),
                 )
             )
         return infos
@@ -886,17 +893,32 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         """Re-probe every address, rebuild clients and re-discover models.
 
         Writes the outcome to the dashboard Log so a manual refresh is visible.
+        A worker checks its own providers first.
         """
         provider = await self._db.get_provider(provider_id)
         if not provider:
             return None
+        if provider.is_worker:
+            return await self._refresh_worker(provider)
         return await self.check_provider(provider, rediscover=True, source="refresh")
+
+    async def recheck(self, providers: list[Provider]) -> None:
+        """Check *providers* as a manual refresh does, for the hub this router
+        works for. Remotes are not asked to check their own in turn, so
+        routers linked in a circle cannot keep each other busy."""
+        await self._check_many(providers, rediscover=True, source="refresh")
+
+    def offline_reason(self, provider: Provider) -> str | None:
+        """Why an offline provider is, in words that name no address."""
+        return self._reported_detail(provider)
 
     def status_detail(self, provider_id: int) -> str | None:
         """Why a provider is not usable although an address answers, if known."""
         return self._status_detail.get(provider_id)
 
-    def _reported_detail(self, provider: Provider) -> str | None:
+    def _reported_detail(
+        self, provider: Provider, models: Sequence[ProviderModel] = ()
+    ) -> str | None:
         """The reason shown with a provider; an offline one always has one.
 
         The fallback names no address: it is shown to non-admins too.
@@ -906,7 +928,10 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
         if detail is None and provider.status == ProviderStatus.OFFLINE:
             if provider.is_worker and not self.worker_hub.is_connected(pid):
                 return self._child_reasons.get(pid, "worker is not connected")
-            return "no address responded"
+            return self.worker_hub.down_reason(pid) or "no address responded"
+        down = sum(m.offline for m in models)
+        if detail is None and down:
+            return f"{down} model{'' if down == 1 else 's'} offline on the worker"
         return detail
 
     @staticmethod
@@ -930,6 +955,7 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
             # Its models belong to its providers; the worker row has none.
             await self._db.set_provider_models(provider_id, [])
             self._hot_models.pop(provider_id, None)
+            self._relist_due.discard(provider_id)
             return
         models_by_name: dict[str, ProviderModel] = {}
         cache_prefixed = 0
@@ -1000,6 +1026,10 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
             tags = [m for m in tags if provider.keeps_model(m.name)]
             for m in tags:
                 clean_name = self._strip_cache_prefix(m.name)
+                if m.offline and (
+                    not provider.is_worker or clean_name in models_by_name
+                ):
+                    continue
                 raw_name = m.name if clean_name != m.name else None
                 if raw_name:
                     cache_prefixed += 1
@@ -1017,6 +1047,10 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
             lcpp_models = [m for m in lcpp_models if provider.keeps_model(m.name)]
             for m in lcpp_models:
                 clean_name = self._strip_cache_prefix(m.name)
+                if m.offline and (
+                    not provider.is_worker or clean_name in models_by_name
+                ):
+                    continue
                 raw_name = m.name if clean_name != m.name else None
                 if raw_name:
                     cache_prefixed += 1
@@ -1079,6 +1113,7 @@ class ProviderManager(HealthChecks, WorkerSync, Benchmarking):
             if name not in models_by_name:
                 _upsert_model(clean_name=name, raw_name=None, details={"_manual": True})
         all_models = list(models_by_name.values())
+        self._relist_due.discard(provider_id)
         await self._db.set_provider_models(provider_id, all_models)
         if cache_prefixed:
             logger.info(

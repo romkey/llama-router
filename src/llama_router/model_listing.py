@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import hashlib
+import json
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from .database import Database
-from .models import ProviderStatus
+from .models import ProviderModel, ProviderStatus
 from .router import Router
-from .routing_table import ModelAccess, RoutingInputs, RoutingTable
+from .routing_table import ModelAccess, RoutingInputs, RoutingTable, load_inputs
 
 
 async def listed_models(
@@ -131,13 +133,81 @@ def served_models(
             cur = best.get(m.name)
             if cur is None or (m.id or 0) < (cur.id or 0):
                 best[m.name] = m
-    return [
-        {
-            "name": m.name,
-            "size": m.size,
-            "digest": m.digest,
-            "modified_at": m.modified_at,
-            "details": m.details or {},
-        }
-        for _, m in sorted(best.items())
-    ]
+    return [_row(m) for _, m in sorted(best.items())]
+
+
+def _row(m: ProviderModel) -> dict[str, Any]:
+    return {
+        "name": m.name,
+        "size": m.size,
+        "digest": m.digest,
+        "modified_at": m.modified_at,
+        "details": m.details or {},
+    }
+
+
+async def offline_models(
+    db: Database,
+    router: Router | None,
+    listed: Collection[str],
+    *,
+    provider_id: int | None = None,
+    access: ModelAccess | None = None,
+) -> list[dict[str, Any]]:
+    """What a hub would be listed besides *listed* if every provider shared
+    with it were up, shaped like :func:`listed_models`' rows.
+
+    Without this a hub cannot tell a model whose provider is down for now
+    from one that was removed. A group none of whose members is served counts
+    when a member is among them.
+    """
+    table = (await router.current_table()).view(None) if router is not None else None
+    inputs = router.inputs if router is not None else None
+    if inputs is None:
+        inputs = await load_inputs(db)
+    skip = router.hub_loopback_ids() if router is not None else set()
+    groups = table.groups if table is not None else {}
+    down: dict[str, dict[str, Any]] = {}
+    for p in inputs.providers:
+        if p.id is None or p.id in skip or not p.hub_shared or not p.visible_to(None):
+            continue
+        if provider_id is not None and p.id != provider_id:
+            continue
+        rows = list(inputs.offline_models.get(p.id, ()))
+        if p.status == ProviderStatus.OFFLINE:
+            rows += inputs.models.get(p.id, ())
+        for m in rows:
+            row = _row(m)
+            row["details"] = {
+                k: v for k, v in row["details"].items() if not k.startswith("_")
+            }
+            down.setdefault(m.name, row)
+    out = {n: r for n, r in down.items() if n not in listed}
+    if provider_id is None:
+        # A group hides a model of its name, up or down.
+        out = {n: r for n, r in out.items() if n not in groups}
+        for g in inputs.groups:
+            if g.name in listed or g.name not in groups:
+                continue
+            if any(m.model_name in down for m in g.members):
+                out[g.name] = {
+                    "name": g.name,
+                    "size": 0,
+                    "digest": "",
+                    "modified_at": None,
+                    "details": {"family": "group", "group": True},
+                }
+    return _allowed([r for _, r in sorted(out.items())], table, access)
+
+
+async def hub_listing_digest(
+    db: Database, router: Router, provider_id: int | None = None
+) -> str:
+    """Changes whenever what a hub is listed does: a model came, went, was
+    replaced, or went offline or came back."""
+    rows = await listed_models(db, router, hub_only=True, provider_id=provider_id)
+    down = await offline_models(
+        db, router, {str(m["name"]) for m in rows}, provider_id=provider_id
+    )
+    key = [[[m["name"], m["digest"], m["size"]] for m in part] for part in (rows, down)]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]

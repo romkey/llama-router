@@ -12,7 +12,7 @@ import httpx
 
 from .httpx_errors import describe_httpx_error, raise_for_stream_status
 from .json_io import json_kwargs
-from .models import ProviderModel
+from .models import MODEL_OFFLINE, ProviderModel
 from .upstream_url import split_api_base
 
 if TYPE_CHECKING:
@@ -177,6 +177,15 @@ class OpenAIClient:
                     provider_id=0, name=str(m["id"]), size=None, details=details or None
                 )
             )
+        # A worker's router also names the models whose provider is down.
+        down = data.get("offline_models") if isinstance(data, dict) else None
+        out += [
+            ProviderModel(
+                provider_id=0, name=str(m["id"]), details={MODEL_OFFLINE: True}
+            )
+            for m in down or []
+            if isinstance(m, dict) and m.get("id")
+        ]
         return out
 
     async def get_props(self) -> dict | None:

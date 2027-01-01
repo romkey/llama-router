@@ -16,7 +16,7 @@ import itertools
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from typing import Any
 
 import httpx
@@ -33,6 +33,10 @@ TOKEN_PREFIX = "lrw_"  # noqa: S105  # public prefix, not a secret
 _HELLO_TIMEOUT = 15.0
 # Telling the worker to stop a job must not wait forever on a stuck socket.
 _CANCEL_TIMEOUT = 5.0
+# How long to wait for a worker to check its own providers again.
+_REFRESH_TIMEOUT = 30.0
+# Longest reason kept for a provider that is offline on its worker.
+_MAX_REASON = 300
 
 
 def generate_worker_token() -> str:
@@ -132,6 +136,7 @@ class WorkerConnection:
         router_id: str | None = None,
         expose: str = p.EXPOSE_COMBINED,
         on_catalog: Callable[[WorkerConnection], None] | None = None,
+        features: Collection[str] = (),
     ) -> None:
         self._ws = websocket
         self.worker_id = worker_id
@@ -148,6 +153,10 @@ class WorkerConnection:
         self.expose = expose
         self.catalog: list[dict[str, Any]] | None = None
         self._on_catalog = on_catalog
+        # Digest of the models a worker sharing as one provider lists.
+        self.models_digest: str | None = None
+        self.features = frozenset(features)
+        self._refreshes: dict[int, asyncio.Future[None]] = {}
         self.connected_at = time.time()
         self.jobs_total = 0
         self._pending: dict[int, _Pending] = {}
@@ -194,6 +203,34 @@ class WorkerConnection:
             raise ConnectionError("worker disconnected")
         async with self._send_lock:
             await self._ws.send_bytes(data)
+
+    async def refresh(self, remote: int | None = None) -> bool:
+        """Have the worker check its own providers again (*remote*: only that
+        one). False when it cannot, or did not finish in time.
+
+        What it found is here by then: it sends that before its answer.
+        """
+        if p.FEATURE_REFRESH not in self.features:
+            return False
+        req_id = next(self._ids)
+        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._refreshes[req_id] = done
+        msg: dict[str, Any] = {"type": "refresh", "id": req_id}
+        if remote is not None:
+            msg["provider"] = remote
+        try:
+            async with asyncio.timeout(_REFRESH_TIMEOUT):
+                await self._send_text(msg)
+                await done
+        except (OSError, RuntimeError, WebSocketDisconnect) as exc:
+            # TimeoutError is an OSError.
+            logger.warning(
+                "Worker %s did not refresh: %s", self.name, exc or type(exc).__name__
+            )
+            return False
+        finally:
+            self._refreshes.pop(req_id, None)
+        return True
 
     # --- request lifecycle ---
 
@@ -316,6 +353,16 @@ class WorkerConnection:
             self._finish(pend.id)
         elif kind == "catalog":
             self._take_catalog(msg.get("providers"))
+        elif kind == "models":
+            digest = msg.get("digest")
+            if self.expose == p.EXPOSE_COMBINED and isinstance(digest, str):
+                self.models_digest = digest[:64]
+                if self._on_catalog is not None:
+                    self._on_catalog(self)
+        elif kind == "refreshed":
+            waiter = self._refreshes.get(req_id) if isinstance(req_id, int) else None
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
         else:
             logger.debug("Worker %s sent unknown frame type %r", self.name, kind)
 
@@ -334,13 +381,20 @@ class WorkerConnection:
                 continue
             seen.add(rid)
             locality = item.get("locality")
-            entries.append(
-                {
-                    "id": rid,
-                    "name": name.strip()[:128],
-                    "locality": locality if locality in ("local", "cloud") else "local",
-                }
-            )
+            entry = {
+                "id": rid,
+                "name": name.strip()[:128],
+                "locality": locality if locality in ("local", "cloud") else "local",
+            }
+            # Workers before 0.37 send neither of these.
+            if item.get("online") is False:
+                entry["online"] = False
+                reason = item.get("reason")
+                if isinstance(reason, str) and reason.strip():
+                    entry["reason"] = reason.strip()[:_MAX_REASON]
+            if isinstance(item.get("models"), str):
+                entry["models"] = item["models"][:64]
+            entries.append(entry)
         self.catalog = entries
         if self._on_catalog is not None:
             self._on_catalog(self)
@@ -401,6 +455,9 @@ class WorkerConnection:
 
     def fail_all(self, reason: str) -> None:
         self._closed = True
+        for waiter in self._refreshes.values():
+            if not waiter.done():
+                waiter.set_exception(ConnectionError(reason))
         for req_id, pend in list(self._pending.items()):
             request = self._requests.get(req_id) or httpx.Request(
                 "GET", "worker://unknown"
@@ -557,6 +614,19 @@ class WorkerHub:
             return conn
         return self._conns.get(provider_id)
 
+    def down_reason(self, provider_id: int) -> str | None:
+        """Why a provider shared individually cannot be used although its
+        worker is connected: the worker says it is offline there."""
+        conn = self.get(provider_id)
+        remote = self.remote_id(provider_id)
+        if conn is None or conn.closed or conn.catalog is None or remote is None:
+            return None
+        for entry in conn.catalog:
+            if entry["id"] == remote and entry.get("online") is False:
+                reason = entry.get("reason")
+                return "offline on the worker" + (f": {reason}" if reason else "")
+        return None
+
     def is_connected(self, provider_id: int) -> bool:
         conn = self.get(provider_id)
         return conn is not None and not conn.closed
@@ -669,6 +739,12 @@ class WorkerHub:
                 else p.EXPOSE_COMBINED
             )
             worker_rid = router_identity.parse_id(hello.get("router_id"))
+            raw_features = hello.get("features")
+            features = (
+                [f for f in raw_features if isinstance(f, str)]
+                if isinstance(raw_features, list)
+                else []
+            )
         except (TimeoutError, ValueError, TypeError, WebSocketDisconnect) as exc:
             logger.warning("Worker %s handshake failed: %s", row.get("name"), exc)
             if websocket.application_state == WebSocketState.CONNECTED:
@@ -702,6 +778,7 @@ class WorkerHub:
             router_id=worker_rid,
             expose=expose,
             on_catalog=self._catalog_received,
+            features=features,
         )
 
         previous = self._conns.get(provider_id)

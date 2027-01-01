@@ -110,7 +110,10 @@ async def provider_detail(request: Request, provider_id: int):
     # Only what other Ollama providers have: Ollama cannot pull a cloud or
     # llama.cpp provider's models.
     elsewhere: dict[str, int | None] = {}
+    shared: list[Any] = []
     for other in await pm.list_provider_infos():
+        if other.provider.worker_parent_id == provider_id:
+            shared.append(other)
         if other.provider.is_ollama:
             for m in other.models:
                 if m.name not in local_names:
@@ -127,6 +130,8 @@ async def provider_detail(request: Request, provider_id: int):
                 "extra_headers_text": format_extra_headers(info.provider.extra_headers),
                 "manual_models_text": "\n".join(info.provider.manual_models or []),
                 "missing_models": missing_models,
+                # What a worker shares one by one, with how each is doing.
+                "shared_infos": sorted(shared, key=lambda i: i.provider.name),
                 "family_labels": FAMILY_LABELS,
             },
         ),

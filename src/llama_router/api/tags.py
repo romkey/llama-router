@@ -4,7 +4,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..auth import from_hub, hub_provider, routing_preferences_from_request
-from ..model_listing import key_allows, listed_models
+from ..model_listing import key_allows, listed_models, offline_models
 from . import deps
 
 router = APIRouter()
@@ -23,7 +23,17 @@ async def list_tags(request: Request) -> JSONResponse:
         access=prefs.access if prefs else None,
         owner_user_id=prefs.owner_user_id if prefs else None,
     )
-    return JSONResponse(content={"models": models})
+    content = {"models": models}
+    if from_hub(request):
+        # So the hub can tell a model that is down from one that is gone.
+        content["offline_models"] = await offline_models(
+            deps.get_db(),
+            deps.get_router(),
+            {str(m["name"]) for m in models},
+            provider_id=hub_provider(request),
+            access=prefs.access if prefs else None,
+        )
+    return JSONResponse(content=content)
 
 
 @router.get("/api/version")
@@ -55,6 +65,8 @@ async def ps(request: Request) -> JSONResponse:
             continue
         if info.active_requests > 0:
             for m in info.models:
+                if m.offline:
+                    continue
                 if not await key_allows(deps.get_router(), access, m.name):
                     continue
                 running.append(

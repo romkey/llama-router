@@ -9,9 +9,14 @@ Hub -> worker
     ``request``   {id, target, method, path, headers}
                   followed by zero or more REQ_BODY frames and one REQ_END
     ``cancel``    {id}
+    ``refresh``   {id, provider}  (only to a worker with the ``refresh`` feature)
 
 Worker -> hub
-    ``hello``     {version, protocols, max_concurrency, software_version, router_id}
+    ``hello``     {version, protocols, max_concurrency, software_version, router_id,
+                   expose, features}
+    ``catalog``   {providers: [{id, name, locality, online, reason, models}]}
+    ``models``    {digest}
+    ``refreshed`` {id}
     ``response``  {id, status, headers}
                   followed by zero or more RESP_BODY frames and one RESP_END
     ``error``     {id, kind, message}  (instead of, or after, a response)
@@ -42,6 +47,10 @@ MAX_CHUNK = 256 * 1024
 MAX_MESSAGE_SIZE = 4 * 1024 * 1024
 
 TARGETS = ("ollama", "llamacpp")
+
+# In a worker's ``hello``: it checks its own providers again when the hub
+# sends a ``refresh`` frame, and answers ``refreshed``.
+FEATURE_REFRESH = "refresh"
 
 # A worker answers a path outside its allowlist with 403 and an error that
 # starts with this. Every worker version uses the same words, so the hub can

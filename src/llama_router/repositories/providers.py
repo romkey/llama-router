@@ -19,6 +19,7 @@ from ..db_events import (
 )
 from ..db_sql import qmark, result_mappings
 from ..models import (
+    MODEL_OFFLINE,
     Provider,
     ProviderAddress,
     ProviderModel,
@@ -257,9 +258,10 @@ class ProviderRepository(Repository):
         self, model_name: str, protocol: str | None = None
     ) -> list[Provider]:
         query = (
-            "SELECT p.* FROM providers p "
+            "SELECT p.* FROM providers p "  # noqa: S608 - the only interpolation is a fixed clause
             "JOIN provider_models pm ON p.id = pm.provider_id "
-            "WHERE (pm.name = ? OR pm.raw_name = ?) AND p.status != 'offline'"
+            "WHERE (pm.name = ? OR pm.raw_name = ?) AND p.status != 'offline' "
+            f"AND {_MODEL_ONLINE}"
         )
         params: tuple[Any, ...] = (model_name, model_name)
         if protocol is not None:
@@ -432,7 +434,7 @@ class ProviderRepository(Repository):
                     ) AS rn
                 FROM provider_models pm
                 INNER JOIN providers p ON p.id = pm.provider_id
-                WHERE p.status != 'offline' {shared}
+                WHERE p.status != 'offline' AND {_MODEL_ONLINE} {shared}
             ) ranked
             WHERE rn = 1
             ORDER BY name
@@ -451,6 +453,12 @@ class ProviderRepository(Repository):
             }
             for row in rows
         ]
+
+
+# SQL for "not ProviderModel.offline"; details are stored by json.dumps.
+_MODEL_ONLINE = (
+    f"(pm.details IS NULL OR pm.details NOT LIKE '%\"{MODEL_OFFLINE}\": true%')"
+)
 
 
 def _online_or_none(status: Any) -> bool | None:

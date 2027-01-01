@@ -14,7 +14,7 @@ import httpx
 
 from .httpx_errors import describe_httpx_error, raise_for_stream_status
 from .json_io import json_kwargs
-from .models import ProviderModel
+from .models import MODEL_OFFLINE, ProviderModel
 
 if TYPE_CHECKING:
     from .v1_client import MultipartForm
@@ -107,7 +107,7 @@ class OllamaClient:
         resp = await self._get("/api/tags", op="List Ollama models (/api/tags)")
         resp.raise_for_status()
         data = resp.json()
-        return [
+        models = [
             ProviderModel(
                 provider_id=0,
                 name=m["name"],
@@ -118,6 +118,19 @@ class OllamaClient:
             )
             for m in data.get("models", [])
         ]
+        # A worker's router also names the models whose provider is down.
+        models += [
+            ProviderModel(
+                provider_id=0,
+                name=m["name"],
+                size=m.get("size"),
+                digest=m.get("digest"),
+                modified_at=m.get("modified_at"),
+                details={**(m.get("details") or {}), MODEL_OFFLINE: True},
+            )
+            for m in data.get("offline_models") or []
+        ]
+        return models
 
     async def get_ps(self) -> list[dict]:
         resp = await self._get("/api/ps", op="List running Ollama models (/api/ps)")
